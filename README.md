@@ -162,6 +162,7 @@ Validate a backup before restoring it:
 - No container has access to the Docker API, so the Homarr dashboard cannot read container settings or secrets.
 - Homarr, Glances, and Gluetun telemetry are internal. nginx is the only Homarr entrypoint.
 - nginx is intended for LAN use. Keep `BIND_IP` and `NGINX_PORT` behind your router and do not forward it publicly. Docker-published ports usually bypass the NAS host firewall, so the router is the boundary that matters.
+- As a second layer, nginx answers only private-network clients (403 otherwise) and only local host names such as the NAS IP, `nas` or `nas.local` (421 otherwise, which blocks DNS rebinding). See [`docs/setup.md`](docs/setup.md#lan-binding) to allow another host name.
 - Seerr stays direct on its configured port. Do not forward that port publicly.
 - If Docker is not on `PATH`, run manual compose commands with your host's `docker-compose` binary or export `DOCKER_COMPOSE_BIN`.
 - Use only legally obtained media.

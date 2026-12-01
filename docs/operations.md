@@ -74,7 +74,7 @@ The nginx `/health` endpoint checks proxy liveness, not upstream readiness. App 
 
 Security model:
 - qBittorrent is the only service routed through Gluetun/Mullvad.
-- nginx is intended for LAN use. Router rules should keep `NGINX_PORT` non-public; Docker-published ports usually bypass the NAS host firewall.
+- nginx is intended for LAN use. Router rules should keep `NGINX_PORT` non-public; Docker-published ports usually bypass the NAS host firewall. nginx also serves only private-network clients and local host names (see [`setup.md`](setup.md#lan-binding)).
 - Seerr stays direct on its configured port.
 - Homarr is public only inside the trusted LAN. Its NAS Control Room board requires credentials.
 - Glances and Gluetun telemetry have no published host ports.

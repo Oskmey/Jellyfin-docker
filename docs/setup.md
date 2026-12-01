@@ -62,6 +62,11 @@ Do not start by changing NAS kernel modules or graphics drivers if transcoding f
 
 Keep both exposed ports behind your router. Docker-published ports usually bypass the NAS host firewall, so do not rely on it alone. Do not forward nginx, Seerr, or the qBittorrent WebUI publicly.
 
+nginx adds two LAN-only checks in `nginx/conf.d/default.conf`:
+
+- **Client address.** Only private and loopback addresses are served: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `127.0.0.0/8`, IPv6 ULA and link-local. Other clients get 403, even if a router port-forward is added by mistake. This works only when nginx sees the real client address. Rootless Docker/Podman port forwarding, or a router that rewrites the source of forwarded traffic, makes every client look private, so the router stays the main boundary.
+- **Host name.** Only IP addresses, `localhost`, single-label names such as `nas`, and names ending in `.local`, `.lan`, `.home`, `.home.arpa`, `.internal` or `.localdomain` are served. Other names get 421, so a public domain pointed at your LAN cannot reach the apps through a visitor's browser (DNS rebinding). If you open the stack through another name, such as your router's domain (`nas.fritz.box`) or a custom domain in local DNS, add it to the `lan_host` map, for example `~\.fritz\.box$ 1;`. Then reload nginx with `docker compose exec nginx-proxy nginx -s reload`. Setup and doctor warn when the `HOMARR_BASE_URL` host would be rejected.
+
 ## Start stack
 
 For an existing installation, use the checkpoint and migration procedure in [`updating.md`](updating.md) before recreating containers. The command below is for initial startup.

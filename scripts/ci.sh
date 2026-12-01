@@ -5,6 +5,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 CI_ENV_FILE=""
 TEST_ROOT=""
+NGINX_TEST_CONTAINER=""
+
+# Both the nginx lan_host map and stack.sh host_is_lan_name are tested against
+# these lists, so the two cannot drift apart.
+LAN_HOST_FIXTURES=(localhost 192.168.1.10 nas nas.lan '[fd00::1]')
+PUBLIC_HOST_FIXTURES=(evil.example.com nas.example.com)
 
 BASH_FILES=(
   "scripts/stack.sh"
@@ -28,6 +34,9 @@ cleanup() {
   fi
   if [[ -n "${TEST_ROOT}" && -d "${TEST_ROOT}" ]]; then
     rm -rf "${TEST_ROOT}"
+  fi
+  if [[ -n "${NGINX_TEST_CONTAINER}" ]]; then
+    docker rm -f "${NGINX_TEST_CONTAINER}" >/dev/null 2>&1 || true
   fi
 }
 
@@ -91,6 +100,43 @@ validate_nginx() {
   [[ -n "${nginx_image}" ]] || fail "Cannot determine the nginx-proxy image."
   # Variable upstreams resolve per request, so syntax checks need no running apps.
   docker run --rm -v "${REPO_ROOT}/nginx/conf.d:/etc/nginx/conf.d:ro" --entrypoint nginx "${nginx_image}" -t
+  test_nginx_behaviour "${nginx_image}"
+}
+
+# Probes only nginx-answered routes, so no upstream or Docker DNS is needed.
+test_nginx_behaviour() {
+  local nginx_image="$1" host status headers attempt
+
+  log_step "nginx behaviour tests"
+  NGINX_TEST_CONTAINER="$(docker run -d -v "${REPO_ROOT}/nginx/conf.d:/etc/nginx/conf.d:ro" "${nginx_image}")" ||
+    fail "Failed to start the nginx test container."
+  for attempt in {1..20}; do
+    status="$(nginx_probe_status localhost /health || true)"
+    [[ "${status}" != 200 ]] || break
+    (( attempt < 20 )) || fail "nginx test container did not answer /health."
+    sleep 0.5
+  done
+
+  for host in "${LAN_HOST_FIXTURES[@]}"; do
+    status="$(nginx_probe_status "${host}:8090" /health)"
+    [[ "${status}" == 200 ]] || fail "nginx rejected LAN host ${host} with ${status}."
+  done
+  for host in "${PUBLIC_HOST_FIXTURES[@]}"; do
+    status="$(nginx_probe_status "${host}:8090" /health)"
+    [[ "${status}" == 421 ]] || fail "nginx answered public host ${host} with ${status}, expected 421."
+  done
+
+  headers="$(docker exec "${NGINX_TEST_CONTAINER}" curl -sS -o /dev/null -D - -H 'Host: nas.local:8090' http://127.0.0.1/jellyfin)"
+  grep -Eiq $'^location: /jellyfin/\r?$' <<< "${headers}" ||
+    fail "nginx did not send a relative /jellyfin/ redirect: ${headers}"
+  grep -Eiq '^x-content-type-options: nosniff' <<< "${headers}" ||
+    fail "nginx did not send X-Content-Type-Options: nosniff."
+  docker rm -f "${NGINX_TEST_CONTAINER}" >/dev/null
+  NGINX_TEST_CONTAINER=""
+}
+
+nginx_probe_status() {
+  docker exec "${NGINX_TEST_CONTAINER}" curl -sS -o /dev/null -w '%{http_code}' -H "Host: $1" "http://127.0.0.1$2"
 }
 
 validate_compose() {
@@ -530,6 +576,16 @@ test_common_env_helpers() {
     [[ "$(stat -c '%a' "${env_file}")" == 600 ]] || fail "Env repair did not restrict permissions."
     load_env_file "${env_file}"
     [[ "${COMMON_PATH}" == /srv/media && "${TZ}" == UTC ]] || fail "Repaired env file did not load cleanly."
+
+    local host
+    for host in "${LAN_HOST_FIXTURES[@]}" NAS.Local; do
+      host_is_lan_name "${host}" || fail "host_is_lan_name rejected LAN host ${host}."
+    done
+    for host in "${PUBLIC_HOST_FIXTURES[@]}"; do
+      ! host_is_lan_name "${host}" || fail "host_is_lan_name accepted public host ${host}."
+    done
+    [[ "$(url_origin_host 'http://nas.local:8090/')" == nas.local ]] || fail "url_origin_host kept the port."
+    [[ "$(url_origin_host 'http://[fd00::1]:8090')" == '[fd00::1]' ]] || fail "url_origin_host broke an IPv6 host."
   )
 }
 

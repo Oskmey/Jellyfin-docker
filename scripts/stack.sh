@@ -313,14 +313,42 @@ validate_integer() {
   [[ "${value}" =~ ^[0-9]+$ ]] || fail "${key} must be numeric: ${value}"
 }
 
+# Mirrors the $lan_host map in nginx/conf.d/default.conf, which answers 421 to
+# any other host name.
+host_is_lan_name() {
+  local host="${1,,}"
+
+  [[ "${host}" == localhost ||
+    "${host}" =~ ^[0-9.]+$ ||
+    "${host}" =~ ^\[[0-9a-f:.]+\]$ ||
+    "${host}" =~ ^[a-z0-9-]+$ ||
+    "${host}" =~ \.(local|lan|home|home\.arpa|internal|localdomain)$ ]]
+}
+
+# Prints the host of an origin such as http://nas.local:8090/ or http://[::1]:8090.
+url_origin_host() {
+  local host="${1#*://}"
+
+  host="${host%/}"
+  if [[ "${host}" == \[* ]]; then
+    printf '%s]' "${host%%]*}"
+  else
+    printf '%s' "${host%%:*}"
+  fi
+}
+
 validate_http_url() {
   local key="$1"
   local value="${!key:-}"
+  local host
 
   [[ -n "${value}" ]] || return 0
   if [[ "${key}" == HOMARR_BASE_URL ]]; then
     [[ "${value}" =~ ^https?://[^/?#@[:space:]]+/?$ && "${value}" != *\\* ]] ||
       fail "HOMARR_BASE_URL must be an http:// or https:// origin, optionally ending in /, without credentials, a path, query, or fragment."
+    host="$(url_origin_host "${value}")"
+    host_is_lan_name "${host}" ||
+      warn "HOMARR_BASE_URL host ${host} is not a local name, so nginx will answer 421. Use the NAS IP or a .local/.lan name, or add the domain to the lan_host map in nginx/conf.d/default.conf."
     return 0
   fi
   [[ "${value}" =~ ^https?://[^[:space:]]+$ ]] || fail "${key} must start with http:// or https:// and contain no spaces: ${value}"

@@ -213,3 +213,7 @@ Verify proxy routes locally:
 ```bash
 ./scripts/stack.sh security-check
 ```
+
+nginx refuses some requests on purpose:
+- `403 Forbidden`: the client address is not private or loopback. Connect from the LAN, not through a public port-forward or a VPN outside the allowed ranges.
+- `421 Misdirected Request`: the host name in the URL is not local. Use the NAS IP or a `.local`/`.lan` name, or add the name to the `lan_host` map in `nginx/conf.d/default.conf` (see [`setup.md`](setup.md#lan-binding)). Then run `docker compose exec nginx-proxy nginx -s reload`.
