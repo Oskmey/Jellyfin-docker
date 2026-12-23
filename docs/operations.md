@@ -76,7 +76,7 @@ Security model:
 - qBittorrent is the only service routed through Gluetun/Mullvad.
 - nginx is intended for LAN use. Router rules should keep `NGINX_PORT` non-public; Docker-published ports usually bypass the NAS host firewall. nginx also serves only private-network clients and local host names (see [`setup.md`](setup.md#lan-binding)).
 - Seerr stays direct on its configured port.
-- Gluetun binds its control API to `127.0.0.1:8000` inside the network namespace it shares with qBittorrent. The default policy denies access. Keep the port unpublished.
+- Gluetun binds its control API to `127.0.0.1:8000` inside the network namespace it shares with qBittorrent. Keep the port unpublished and mount `gluetun/control.toml` read-only. Its empty role list denies access. Without this file, [Gluetun v3.41.3 grants access to several routes](https://github.com/qdm12/gluetun/blob/v3.41.3/internal/server/middlewares/auth/settings.go#L67-L90).
 - No service mounts the Docker socket.
 
 ## Memory on a small NAS

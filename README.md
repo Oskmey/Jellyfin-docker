@@ -151,6 +151,7 @@ To validate a backup against a populated installation, keep `--dry-run` in the c
   - `restore`: allowlisted config restore with dry-run and overwrite protection
 - `scripts/ci.sh`: repository checks run by GitHub Actions
 - `nginx/conf.d/default.conf`: reverse proxy routes
+- `gluetun/control.toml` keeps the VPN control API closed to all clients.
 - `docs/`: onboarding, operations, and troubleshooting
 
 ## Notes
@@ -162,7 +163,7 @@ To validate a backup against a populated installation, keep `--dry-run` in the c
 - Core services now include healthchecks to make restarts and cold starts more predictable.
 - Images use literal `:latest` tags, except Gluetun, which tracks its newest stable release through `:v3` because its `latest` tag is a development build. Updates are manual and staged per service; follow [`docs/updating.md`](docs/updating.md) before pulling images or migrating data.
 - Docker JSON logs are rotated by default to reduce slow NAS disk growth.
-- No service mounts the Docker socket. Gluetun's control API binds to loopback in the shared VPN namespace and denies access by default.
+- No service mounts the Docker socket. Gluetun's control API binds to loopback in the shared VPN namespace. The stack explicitly grants no clients access.
 - nginx is intended for LAN use. Keep `BIND_IP` and `NGINX_PORT` behind your router and do not forward it publicly. Docker-published ports usually bypass the NAS host firewall, so the router is the boundary that matters.
 - As a second layer, nginx answers only private-network clients (403 otherwise) and only local host names such as the NAS IP, `nas` or `nas.local` (421 otherwise, which blocks DNS rebinding). See [`docs/setup.md`](docs/setup.md#lan-binding) to allow another host name.
 - Seerr stays direct on its configured port. Do not forward that port publicly.

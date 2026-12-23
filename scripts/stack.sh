@@ -162,6 +162,7 @@ run_compose() {
 }
 
 validate_compose() {
+  [[ -f "${REPO_ROOT}/gluetun/control.toml" ]] || fail "Missing gluetun/control.toml. Restore the control policy from Git."
   run_compose config >/dev/null || fail "Docker Compose configuration validation failed."
   log_ok "Compose config validates (${COMPOSE_CMD_DISPLAY})."
 }
@@ -881,6 +882,11 @@ security_control_listener_is_local() {
 
 security_check_gluetun_control_policy() {
   local gluetun_id="$1" listeners response status
+  # Older v3 images grant access to several routes if the policy is missing.
+  if ! "${DOCKER_BIN}" inspect --format '{{json .Mounts}}' "${gluetun_id}" |
+    jq -e 'any(.[]; .Destination == "/gluetun/auth/config.toml" and .RW == false)' >/dev/null; then
+    fail "Gluetun needs its read-only control policy mount."
+  fi
   listeners="$(security_get_listeners "${gluetun_id}")" || fail "Cannot inspect Gluetun listeners with netstat or ss."
   security_control_listener_is_local <<< "${listeners}" ||
     fail "Gluetun must listen on 127.0.0.1:8000 only."

@@ -163,6 +163,12 @@ EOF
   ' <<< "${rendered_config}" >/dev/null || fail "Compose network isolation changed."
   jq -e '.services | (has("homarr") or has("glances")) | not' <<< "${rendered_config}" >/dev/null ||
     fail "Compose still includes a retired dashboard service."
+  local policy="${REPO_ROOT}/gluetun/control.toml"
+  jq -e --arg policy "${policy}" '.services.gluetun |
+    .environment.HTTP_CONTROL_SERVER_AUTH_CONFIG_FILEPATH as $target |
+    any(.volumes[]; .type == "bind" and .source == $policy and .target == $target and .read_only)
+  ' <<< "${rendered_config}" >/dev/null || fail "Gluetun needs its read-only control policy."
+  [[ "$(grep -v '^#' "${policy}")" == 'roles = []' ]] || fail "The control policy must grant no roles."
   # Change only the disposable fixture. A missing VPN key must fail preflight.
   sed -i '/^WIREGUARD_PRIVATE_KEY=/d' "${CI_ENV_FILE}"
   if env -u WIREGUARD_PRIVATE_KEY "${compose[@]}" config --quiet >/dev/null 2>&1; then
@@ -640,10 +646,12 @@ test_vpn_diagnostics() {
     fail "Control server check accepted a missing listener."
   fi
 
-  local http_result
+  local http_result mount_writable=false
   # shellcheck disable=SC2317,SC2329 # Used in place of docker exec.
   control_probe_stub() {
-    if [[ "$3" == sh ]]; then
+    if [[ "$1" == inspect ]]; then
+      printf '[{"Destination":"/gluetun/auth/config.toml","RW":%s}]\n' "${mount_writable}"
+    elif [[ "$3" == sh ]]; then
       printf '%s\n' "${loopback}"
     else
       printf '%s\n' "${http_result}" >&2
@@ -653,6 +661,9 @@ test_vpn_diagnostics() {
   DOCKER_BIN=control_probe_stub
   http_result='HTTP/1.1 401 Unauthorized'
   security_check_gluetun_control_policy fixture >/dev/null
+  if (mount_writable=true security_check_gluetun_control_policy fixture) >/dev/null 2>&1; then
+    fail "Gluetun check accepted a writable policy."
+  fi
   http_result='wget: download timed out'
   if (security_check_gluetun_control_policy fixture) >/dev/null 2>&1; then
     fail "Gluetun probe mistook a connection failure for an authentication denial."

@@ -49,6 +49,7 @@ services:
       DNS_UPSTREAM_RESOLVERS: cloudflare
       # Keep the control server inside the shared Gluetun/qBittorrent namespace.
       HTTP_CONTROL_SERVER_ADDRESS: 127.0.0.1:8000
+      HTTP_CONTROL_SERVER_AUTH_CONFIG_FILEPATH: /gluetun/auth/config.toml
     healthcheck:
       test: ["CMD", "/gluetun-entrypoint", "healthcheck"]
       interval: 30s
@@ -57,6 +58,13 @@ services:
       start_period: 20s
     networks:
       - media
+    volumes:
+      - type: bind
+        source: ./gluetun/control.toml
+        target: /gluetun/auth/config.toml
+        read_only: true
+        bind:
+          create_host_path: false
 
   qbittorrent:
     image: lscr.io/linuxserver/qbittorrent:latest

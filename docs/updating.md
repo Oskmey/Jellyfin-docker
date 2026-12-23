@@ -97,7 +97,7 @@ Run the applicable gates before another pull:
 - Browser login and authenticated internal integrations for the upgraded app.
 - Sonarr/Radarr download-client tests, import paths, and hardlinks on an existing imported file; retain the shared `/data` mount.
 - Jellyfin wizard/login at `/jellyfin/web/index.html`, empty app Base URL, playback, subtitle and GPU checks. nginx continues stripping the prefix.
-- Gluetun’s control API remains bound to loopback in the shared VPN namespace with access denied by default.
+- Gluetun’s control API remains bound to loopback in the shared VPN namespace. Confirm the read-only `gluetun/control.toml` mount is present and unauthenticated status requests receive 401 or 403.
 
 Healthchecks report liveness/readiness and startup dependencies gate only declared relationships. They do not restart an unhealthy process or replace these functional checks.
 
