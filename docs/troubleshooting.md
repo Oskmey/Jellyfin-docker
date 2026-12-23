@@ -28,22 +28,9 @@ Notes:
 - Immediately after startup, wait for healthchecks to settle before assuming a persistent proxy issue.
 - `docker compose ps` should show `healthy` for the affected upstream. nginx starts independently and returns a generic 503 while an upstream is unavailable; its own `/health` does not test upstream readiness.
 
-## Homarr loads but a widget is unavailable
+## nginx returns 404 at the root
 
-Cause:
-- the application integration URL or API key is wrong
-- the upstream is still starting
-- the Glances or Gluetun integration is using a browser URL instead of its internal Docker URL
-
-Fix:
-```bash
-docker compose ps
-docker compose logs --tail 100 homarr glances gluetun
-```
-
-Compare the integration URL with [`homarr.md`](homarr.md). Do not publish an internal telemetry port to work around an integration error.
-
-If a public widget reveals an internal URL, username, request detail, download name, VPN address, filesystem, or raw error, remove it from **Home Cinema** immediately and keep it only on the private board after verifying its fields.
+There is no landing page. From a LAN client, open [an app URL](../README.md#quick-start) such as `/jellyfin/` or use `/health` to check nginx. Both `/` and `/homepage` return 404. Seerr uses its own port (`5055` by default).
 
 ## qBittorrent cannot connect or has no VPN tunnel
 

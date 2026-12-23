@@ -70,20 +70,13 @@ Use this order for a clean first setup:
 - Connect to Jellyfin at `http://jellyfin:8096`, Sonarr at `http://sonarr:8989/sonarr`, and Radarr at `http://radarr:7878/radarr`, using the credentials/API keys each integration requests.
 - Seerr runs as `PUID:PGID`; existing config files must be writable by that identity. Setup reuses existing folders without automatically changing their ownership.
 
-8. Configure Homarr
-- URL: `http://<host>:<NGINX_PORT>/`
-- Create the owner account and keep the NAS Control Room board private
-- Create the public Home Cinema board and connect the internal integrations
-- Apply the exact board, privacy, responsive-layout, and appearance recipe in [`homarr.md`](homarr.md)
-- Export a Homarr backup after configuration and store the encryption key separately
-
-9. Install Jellyfin Intro Skipper plugin
+8. Install Jellyfin Intro Skipper plugin
 - Install a stable Intro Skipper release compatible with your Jellyfin major version; follow the compatibility gate in [`updating.md`](updating.md).
 - Restart Jellyfin after install
 - Run the intro detection scheduled task in Jellyfin (Dashboard -> Scheduled Tasks)
 - On a low-memory NAS, schedule intro detection, trickplay image extraction, and chapter image extraction overnight, or disable trickplay and chapter images, so they do not overlap with downloads
 
-10. Trigger library scans
+9. Trigger library scans
 - In Jellyfin, rescan libraries
 - Validate playback for at least one movie and one TV episode
 - Validate subtitle auto-download from Bazarr on one new import

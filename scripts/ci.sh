@@ -5,12 +5,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 CI_ENV_FILE=""
 TEST_ROOT=""
+NGINX_IMAGE=""
 NGINX_TEST_CONTAINER=""
 
-# Both the nginx lan_host map and stack.sh host_is_lan_name are tested against
-# these lists, so the two cannot drift apart.
-LAN_HOST_FIXTURES=(localhost 192.168.1.10 nas nas.lan '[fd00::1]')
-PUBLIC_HOST_FIXTURES=(evil.example.com nas.example.com)
+LAN_HOST_FIXTURES=(localhost 192.168.1.10 nas NAS.Local nas.lan nas.home nas.home.arpa nas.internal nas.localdomain '[fd00::1]')
+PUBLIC_HOST_FIXTURES=(evil.example.com nas.example.com nas.local.example.org nas.home.arpa.example.com)
 
 BASH_FILES=(
   "scripts/stack.sh"
@@ -93,19 +92,15 @@ lint_yaml() {
 }
 
 validate_nginx() {
-  local nginx_image
-
   log_step "nginx validation"
-  nginx_image="$(awk '/^  nginx-proxy:/ {found = 1} found && $1 == "image:" {print $2; exit}' "${REPO_ROOT}/docker-compose.yml")"
-  [[ -n "${nginx_image}" ]] || fail "Cannot determine the nginx-proxy image."
   # Variable upstreams resolve per request, so syntax checks need no running apps.
-  docker run --rm -v "${REPO_ROOT}/nginx/conf.d:/etc/nginx/conf.d:ro" --entrypoint nginx "${nginx_image}" -t
-  test_nginx_behaviour "${nginx_image}"
+  docker run --rm -v "${REPO_ROOT}/nginx/conf.d:/etc/nginx/conf.d:ro" --entrypoint nginx "${NGINX_IMAGE}" -t
+  test_nginx_behaviour "${NGINX_IMAGE}"
 }
 
 # Probes only nginx-answered routes, so no upstream or Docker DNS is needed.
 test_nginx_behaviour() {
-  local nginx_image="$1" host status headers attempt
+  local nginx_image="$1" host status headers attempt path
 
   log_step "nginx behaviour tests"
   NGINX_TEST_CONTAINER="$(docker run -d -v "${REPO_ROOT}/nginx/conf.d:/etc/nginx/conf.d:ro" "${nginx_image}")" ||
@@ -125,6 +120,10 @@ test_nginx_behaviour() {
     status="$(nginx_probe_status "${host}:8090" /health)"
     [[ "${status}" == 421 ]] || fail "nginx answered public host ${host} with ${status}, expected 421."
   done
+  for path in / /homepage /homepage/ /assets/nas-cinema-bg.webp /unconfigured; do
+    status="$(nginx_probe_status nas.local "${path}")"
+    [[ "${status}" == 404 ]] || fail "nginx answered ${path} with ${status}, expected 404."
+  done
 
   headers="$(docker exec "${NGINX_TEST_CONTAINER}" curl -sS -o /dev/null -D - -H 'Host: nas.local:8090' http://127.0.0.1/jellyfin)"
   grep -Eiq $'^location: /jellyfin/\r?$' <<< "${headers}" ||
@@ -140,6 +139,7 @@ nginx_probe_status() {
 }
 
 validate_compose() {
+  local rendered_config
   log_step "Compose validation"
 
   CI_ENV_FILE="$(mktemp)" || fail "Failed to create temporary env file."
@@ -150,18 +150,24 @@ WIREGUARD_ADDRESSES=10.64.0.2/32
 WIREGUARD_PRIVATE_KEY=ci-private-key
 EOF
 
-  (
-    cd "${REPO_ROOT}"
-    local rendered_config
-    rendered_config="$(docker compose --env-file "${CI_ENV_FILE}" -f docker-compose.yml config)"
-    grep -Eq '^[[:space:]]+WIREGUARD_PRIVATE_KEY: .+' <<< "${rendered_config}" ||
-      fail "Compose does not pass the Mullvad private key to Gluetun."
-    # Change only the disposable fixture: a missing VPN key must fail preflight.
-    sed -i '/^WIREGUARD_PRIVATE_KEY=/d' "${CI_ENV_FILE}"
-    if env -u WIREGUARD_PRIVATE_KEY docker compose --env-file "${CI_ENV_FILE}" -f docker-compose.yml config --quiet >/dev/null 2>&1; then
-      fail "Compose accepted a missing Mullvad WireGuard private key."
-    fi
-  )
+  local compose=(docker compose --env-file "${CI_ENV_FILE}" -f "${REPO_ROOT}/docker-compose.yml")
+  rendered_config="$("${compose[@]}" config --format json)"
+  NGINX_IMAGE="$(jq -er '.services["nginx-proxy"].image' <<< "${rendered_config}")" ||
+    fail "Cannot determine the nginx-proxy image."
+  jq -e '.services.gluetun.environment.WIREGUARD_PRIVATE_KEY | strings | length > 0' <<< "${rendered_config}" >/dev/null ||
+    fail "Compose does not pass the Mullvad private key to Gluetun."
+  jq -e '.services |
+    .gluetun.environment.HTTP_CONTROL_SERVER_ADDRESS == "127.0.0.1:8000" and
+    .qbittorrent.network_mode == "service:gluetun" and
+    ([to_entries[] | select(.value.ports | length > 0) | .key] | sort) == ["jellyseerr", "nginx-proxy"]
+  ' <<< "${rendered_config}" >/dev/null || fail "Compose network isolation changed."
+  jq -e '.services | (has("homarr") or has("glances")) | not' <<< "${rendered_config}" >/dev/null ||
+    fail "Compose still includes a retired dashboard service."
+  # Change only the disposable fixture. A missing VPN key must fail preflight.
+  sed -i '/^WIREGUARD_PRIVATE_KEY=/d' "${CI_ENV_FILE}"
+  if env -u WIREGUARD_PRIVATE_KEY "${compose[@]}" config --quiet >/dev/null 2>&1; then
+    fail "Compose accepted a missing Mullvad WireGuard private key."
+  fi
 }
 
 test_data_scripts() {
@@ -185,9 +191,12 @@ test_restore_configs() {
   local mode_args=()
 
   log_step "Backup and restore regression tests"
-  mkdir -p "${source_root}/Sonarr/Config" "${source_root}/Glances" "${source_root}/Homepage/Config" "${restore_root}"
+  mkdir -p "${source_root}"/{Sonarr/Config,Jellyseerr/Config/logs,Glances,Homarr/AppData,Homepage/Config} "${restore_root}"
   printf '%s\n' 'original config' > "${source_root}/Sonarr/Config/config.xml"
+  printf '%s\n' '{}' > "${source_root}/Jellyseerr/Config/settings.json"
+  ln -s seerr-rotated.log "${source_root}/Jellyseerr/Config/logs/seerr.log"
   printf '%s\n' '[outputs]' > "${source_root}/Glances/glances.conf"
+  printf '%s\n' 'legacy board' > "${source_root}/Homarr/AppData/board"
   printf '%s\n' 'legacy: retained' > "${source_root}/Homepage/Config/settings.yaml"
   printf "COMMON_PATH='%s'\nPUID='%s'\nPGID='%s'\n" "${source_root}" "$(id -u)" "$(id -g)" > "${restore_env}"
   "${REPO_ROOT}/scripts/stack.sh" backup --env-file "${restore_env}" --output-dir "${TEST_ROOT}/backups" >/dev/null 2>&1
@@ -202,6 +211,16 @@ test_restore_configs() {
   [[ -z "$(find "${restore_root}" -mindepth 1 -print -quit)" ]] || fail "Restore dry run created files."
   "${REPO_ROOT}/scripts/stack.sh" restore --env-file "${restore_env}" --archive "${archive}" >/dev/null
   cmp "${source_root}/Sonarr/Config/config.xml" "${restore_root}/Sonarr/Config/config.xml" || fail "Restored config contents differ."
+  cmp "${source_root}/Jellyseerr/Config/settings.json" "${restore_root}/Jellyseerr/Config/settings.json" || fail "Seerr settings were lost."
+  [[ ! -e "${restore_root}/Jellyseerr/Config/logs" ]] || fail "Seerr rotating logs were included."
+  [[ ! -e "${restore_root}/Glances" && ! -e "${restore_root}/Homarr" ]] || fail "A new backup included retired dashboard data."
+
+  # Older archives contain all three dashboard paths. Exercise rollback against
+  # a legacy archive too, including the single-file Glances target.
+  archive="${TEST_ROOT}/legacy.tar.gz"
+  tar -czf "${archive}" -C "${source_root}" Sonarr/Config Homarr/AppData Glances/glances.conf Homepage/Config
+  "${REPO_ROOT}/scripts/stack.sh" restore --env-file "${restore_env}" --archive "${archive}" --force >/dev/null
+  cmp "${source_root}/Homarr/AppData/board" "${restore_root}/Homarr/AppData/board" || fail "Legacy Homarr archive was not restored."
   cmp "${source_root}/Glances/glances.conf" "${restore_root}/Glances/glances.conf" || fail "Restored Glances config contents differ."
   cmp "${source_root}/Homepage/Config/settings.yaml" "${restore_root}/Homepage/Config/settings.yaml" || fail "Legacy Homepage archive was not restored."
   [[ "$(stat -c '%u:%g:%a' "${restore_root}")" == "${root_metadata}" ]] || fail "Restore changed COMMON_PATH ownership or mode."
@@ -346,6 +365,31 @@ EOF
     [[ "$(stat -c '%a' "${archive}")" == 600 ]] || fail "Published backup permissions are not restricted."
   done
   [[ -z "$(find "${output_dir}" -name '.media-stack-configs-*' -print -quit)" ]] || fail "Backup left a temporary archive."
+
+  # A suffix that sorts last must not displace the newest same-second backup.
+  mv "${archives[0]}" "${output_dir}/media-stack-configs-20260101-000000.zzzzzzz.tar.gz"
+  printf '%s\n' 'latest' > "${TEST_ROOT}/backup source/Sonarr/Config/config.xml"
+  PATH="${stub_dir}:${PATH}" "${REPO_ROOT}/scripts/stack.sh" backup --env-file "${backup_env}" \
+    --output-dir "${output_dir}/" --keep 1 >/dev/null 2>&1
+  archives=("${output_dir}"/*.tar.gz)
+  [[ "${#archives[@]}" -eq 1 ]] || fail "Backup retention did not keep exactly one archive."
+  [[ "$(tar -xOzf "${archives[0]}" Sonarr/Config/config.xml)" == latest ]] || fail "Backup retention removed the newest archive."
+
+  ln -s config.xml "${TEST_ROOT}/backup source/Sonarr/Config/link"
+  if "${REPO_ROOT}/scripts/stack.sh" backup --env-file "${backup_env}" --output-dir "${output_dir}" --keep 1 >/dev/null 2>&1; then
+    fail "Backup published a configuration containing a symlink."
+  fi
+  unlink "${TEST_ROOT}/backup source/Sonarr/Config/link"
+  [[ -f "${archives[0]}" ]] || fail "A failed backup pruned the last good archive."
+
+  mkdir "${TEST_ROOT}/backup source/Radarr"
+  touch "${TEST_ROOT}/backup source/Radarr/Config"
+  if "${REPO_ROOT}/scripts/stack.sh" backup --env-file "${backup_env}" --output-dir "${output_dir}" --keep 1 >/dev/null 2>&1; then
+    fail "Backup accepted a file where a configuration directory was required."
+  fi
+  unlink "${TEST_ROOT}/backup source/Radarr/Config"
+  [[ -f "${archives[0]}" ]] || fail "An invalid configuration pruned the last good archive."
+
   cat > "${stub_dir}/tar" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' 'partial archive' > "$2"
@@ -366,8 +410,7 @@ test_setup_env() {
   local countries='United States $literal \n "quoted" #country'
   local invalid_value
   local index
-  local mode
-  local key
+  local mode path
 
   log_step "Setup env serialization regression tests"
   cp "${REPO_ROOT}/.env.example" "${setup_env}"
@@ -379,12 +422,19 @@ SERVER_COUNTRIES='${countries}'
 WIREGUARD_ADDRESSES='10.64.0.2/32'
 WIREGUARD_PRIVATE_KEY='ci-private-key'
 EOF
-  for ((index=0; index<17; index++)); do printf '\n'; done > "${TEST_ROOT}/setup.answers"
+  # Accept all fourteen settings, then confirm the summary.
+  for ((index=0; index<15; index++)); do printf '\n'; done > "${TEST_ROOT}/setup.answers"
   "${REPO_ROOT}/scripts/stack.sh" setup --env-file "${setup_env}" --force --no-color < "${TEST_ROOT}/setup.answers" > "${TEST_ROOT}/setup.log" 2>&1 || {
     cat "${TEST_ROOT}/setup.log"
     fail "Setup failed to generate an env file with spaces and literal characters."
   }
   [[ "$(stat -c '%a' "${setup_env}")" == 600 ]] || fail "Generated env file is not mode 0600."
+  for path in Homarr Glances Gluetun/Auth; do
+    [[ ! -e "${common_path}/${path}" ]] || fail "Setup provisioned retired ${path}."
+  done
+  if grep -E '^(HOMARR_|GLANCES_|GLUETUN_CONTROL_API_KEY=|JELLYSEERR_EXTERNAL_URL=)' "${setup_env}" >/dev/null; then
+    fail "Setup wrote retired dashboard settings."
+  fi
   (
     set -a
     # shellcheck disable=SC1090
@@ -420,26 +470,21 @@ EOF
   fi
   cmp "${setup_env}" "${TEST_ROOT}/setup.saved" || fail "Invalid settings changed the existing env file."
 
-  cat >> "${setup_env}" <<'EOF'
-NGINX_PORT='invalid-port'
-HOMARR_SECRET_ENCRYPTION_KEY='GENERATE_WITH_SETUP'
-GLUETUN_CONTROL_API_KEY='GENERATE_WITH_SETUP'
-EOF
+  # Missing defaults must not be persisted until all values are valid.
+  grep -v '^JELLYFIN_RENDER_GID=' "${TEST_ROOT}/setup.saved" > "${setup_env}"
+  printf "%s\n" "NGINX_PORT='65536'" >> "${setup_env}"
   cp "${setup_env}" "${TEST_ROOT}/setup.expected"
   if "${REPO_ROOT}/scripts/stack.sh" setup --env-file "${setup_env}" --non-interactive --no-color > "${TEST_ROOT}/setup.log" 2>&1; then
     fail "Non-interactive setup accepted an invalid port."
   fi
-  cmp "${setup_env}" "${TEST_ROOT}/setup.expected" || fail "Setup stored generated secrets before validating settings."
+  cmp "${setup_env}" "${TEST_ROOT}/setup.expected" || fail "Setup wrote defaults before validating settings."
 
-  awk '!/^(HOMARR_BASE_URL|HOMARR_SECRET_ENCRYPTION_KEY|GLUETUN_CONTROL_API_KEY|JELLYFIN_RENDER_GID|WIREGUARD_ALLOWED_IPS)=/' \
+  grep -Ev '^(JELLYFIN_RENDER_GID|WIREGUARD_ALLOWED_IPS)=' \
     "${TEST_ROOT}/setup.saved" > "${setup_env}"
   "${REPO_ROOT}/scripts/stack.sh" setup --env-file "${setup_env}" --non-interactive --no-color > "${TEST_ROOT}/setup.log" 2>&1 || {
     cat "${TEST_ROOT}/setup.log"
-    fail "Setup failed to upsert generated defaults and secrets."
+    fail "Setup failed to fill in missing defaults."
   }
-  for key in HOMARR_BASE_URL HOMARR_SECRET_ENCRYPTION_KEY GLUETUN_CONTROL_API_KEY JELLYFIN_RENDER_GID; do
-    grep -Eq "^${key}='[^']*'$" "${setup_env}" || fail "Setup did not single-quote the ${key} upsert."
-  done
   [[ "$(stat -c '%a' "${setup_env}")" == 600 ]] || fail "Updated env file is not mode 0600."
   [[ -z "$(find "${TEST_ROOT}" -name 'setup.env.tmp.*' -print -quit)" ]] || fail "Setup left temporary env files behind."
   test_setup_preflight "${setup_env}"
@@ -460,18 +505,12 @@ test_setup_preflight() {
   cat >> "${setup_env}" <<'EOF'
 WIREGUARD_PUBLIC_KEY='legacy-unused-key'
 WIREGUARD_ENDPOINT='legacy-unused-endpoint'
+HOMARR_BASE_URL='unused'
+GLUETUN_CONTROL_API_KEY='retired'
 EOF
-  "${REPO_ROOT}/scripts/stack.sh" setup --env-file "${setup_env}" --non-interactive --no-color > "${TEST_ROOT}/setup.log" 2>&1 || fail "Setup rejected legacy unused VPN keys."
-  grep -Fx "WIREGUARD_ENDPOINT='legacy-unused-endpoint'" "${setup_env}" >/dev/null || fail "Setup rewrote a legacy key during reuse."
-  grep -Fx "WIREGUARD_PUBLIC_KEY='legacy-unused-key'" "${setup_env}" >/dev/null || fail "Setup rewrote a legacy public key during reuse."
-
-  cp "${setup_env}" "${failing_env}"
-  printf "%s\n" "HOMARR_BASE_URL='http://localhost:8090/unsupported-path'" >> "${failing_env}"
-  cp "${failing_env}" "${TEST_ROOT}/invalid-origin.expected"
-  if "${REPO_ROOT}/scripts/stack.sh" setup --env-file "${failing_env}" --non-interactive --no-color > "${TEST_ROOT}/setup.log" 2>&1; then
-    fail "Setup accepted a Homarr base URL with a path."
-  fi
-  cmp "${failing_env}" "${TEST_ROOT}/invalid-origin.expected" || fail "Invalid Homarr origin changed the env file."
+  cp "${setup_env}" "${TEST_ROOT}/legacy.expected"
+  "${REPO_ROOT}/scripts/stack.sh" setup --env-file "${setup_env}" --non-interactive --no-color > "${TEST_ROOT}/setup.log" 2>&1 || fail "Setup rejected legacy keys."
+  cmp "${setup_env}" "${TEST_ROOT}/legacy.expected" || fail "Setup rewrote legacy settings during reuse."
 
   awk '!/^COMMON_PATH=/' "${setup_env}" > "${failing_env}"
   printf "COMMON_PATH='%s'\n" "${TEST_ROOT}/unprovisioned" >> "${failing_env}"
@@ -509,7 +548,8 @@ test_security_helpers() {
     # shellcheck disable=SC2317,SC2329 # Called by the sourced HTTP probe.
     curl() {
       [[ "$*" == *'--connect-timeout 5'* && "$*" == *'--max-time 15'* ]] || fail "HTTP probe has no timeout."
-      printf '%s' 000
+      # On timeout curl reports status 000 and an empty redirect URL.
+      if [[ "$*" == *'%{http_code}'* ]]; then printf '%s' 000; fi
       return 28
     }
     if security_http_status http://example.invalid >/dev/null; then fail "HTTP probe swallowed a transport failure."; fi
@@ -534,7 +574,7 @@ test_security_helpers() {
     # shellcheck disable=SC2317,SC2329 # Called indirectly through COMPOSE_CMD.
     compose_stub() {
       case "$*" in
-        *'config --services') printf '%s\n' gluetun nginx-proxy jellyseerr homarr flaresolverr ;;
+        *'config --services') printf '%s\n' gluetun nginx-proxy jellyseerr sonarr flaresolverr ;;
         *'ps -q flaresolverr') ;;
         *'ps -q '*) printf 'id-%s\n' "${*: -1}" ;;
       esac
@@ -550,11 +590,86 @@ test_security_helpers() {
     DOCKER_BIN=docker_stub
     fixture_published=none
     security_assert_only_expected_published_ports >/dev/null
-    fixture_published=homarr
+    fixture_published=sonarr
     if (security_assert_only_expected_published_ports) >/dev/null 2>&1; then
-      fail "Port check accepted a published Homarr port."
+      fail "Port check accepted a published Sonarr port."
     fi
+
+    test_vpn_diagnostics
   )
+}
+
+# Use the real parsers with container responses supplied by these fixtures.
+test_vpn_diagnostics() {
+  local fixture_json invalid
+  # shellcheck disable=SC2317,SC2329 # Invoked by the sourced security checks.
+  security_fetch_container_json() { printf '%s\n' "${fixture_json}"; }
+  fixture_json=$'{\n  "ip": "192.0.2.1", "mullvad_exit_ip": true\n}'
+  security_expect_mullvad_status gluetun fixture true >/dev/null
+  fixture_json='{"ip":"192.0.2.2","mullvad_exit_ip":false}'
+  security_expect_mullvad_status sonarr fixture false >/dev/null
+  for invalid in 'invalid' '{}' '{"mullvad_exit_ip":"true"}' '{"nested":{"mullvad_exit_ip":true}}' '{"mullvad_exit_ip":false}'; do
+    fixture_json="${invalid}"
+    if (security_expect_mullvad_status gluetun fixture true) >/dev/null 2>&1; then
+      fail "Mullvad check trusted a missing, invalid or false VPN flag."
+    fi
+  done
+
+  # shellcheck disable=SC2317,SC2329 # Invoked by the sourced DHT check.
+  security_fetch_qbittorrent_api_json() {
+    case "$2" in
+      app/preferences) printf '%s\n' "${fixture_json}" ;;
+      transfer/info) printf '%s\n' '{ "dht_nodes": 12 }' ;;
+    esac
+  }
+  fixture_json='{ "dht": true }'
+  security_check_qbittorrent_dht fixture >/dev/null
+  fixture_json='{"dht":"true"}'
+  if (security_check_qbittorrent_dht fixture) >/dev/null 2>&1; then
+    fail "DHT check accepted a string instead of a boolean."
+  fi
+
+  local loopback='tcp 0 0 127.0.0.1:8000 0.0.0.0:* LISTEN'
+  security_control_listener_is_local <<< "${loopback}" || fail "Loopback control listener was rejected."
+  for invalid in 'tcp 0 0 0.0.0.0:8000 0.0.0.0:* LISTEN' 'tcp 0 0 :::8000 :::* LISTEN'; do
+    if printf '%s\n' "${loopback}" "${invalid}" | security_control_listener_is_local; then
+      fail "Control server check accepted a wildcard listener."
+    fi
+  done
+  if security_control_listener_is_local <<< 'tcp 0 0 127.0.0.1:8001 0.0.0.0:* LISTEN'; then
+    fail "Control server check accepted a missing listener."
+  fi
+
+  local http_result
+  # shellcheck disable=SC2317,SC2329 # Used in place of docker exec.
+  control_probe_stub() {
+    if [[ "$3" == sh ]]; then
+      printf '%s\n' "${loopback}"
+    else
+      printf '%s\n' "${http_result}" >&2
+      return 1
+    fi
+  }
+  DOCKER_BIN=control_probe_stub
+  http_result='HTTP/1.1 401 Unauthorized'
+  security_check_gluetun_control_policy fixture >/dev/null
+  http_result='wget: download timed out'
+  if (security_check_gluetun_control_policy fixture) >/dev/null 2>&1; then
+    fail "Gluetun probe mistook a connection failure for an authentication denial."
+  fi
+
+  local tcp='tcp LISTEN 0 128 192.0.2.1%tun0:4500 0.0.0.0:*'
+  local udp='udp UNCONN 0 0 192.0.2.1%tun0:4500 0.0.0.0:*'
+  printf '%s\n' "${tcp}" "${udp}" | security_tunnel_has_both_listeners 192.0.2.1 4500 ||
+    fail "Tunnel check rejected matching TCP and UDP sockets."
+  if printf '%s\n' "${tcp}" "${udp}" | security_tunnel_has_both_listeners 192.0.2.1 450; then
+    fail "Tunnel check accepted a partial port match."
+  fi
+  for invalid in 'tcp LISTEN 0 128 192.0.2.2%eth0:4500 *:*' 'udp 0 0 0.0.0.0:4500 0.0.0.0:*' 'tcp6 0 0 :::4500 :::* LISTEN'; do
+    if printf '%s\n' "${tcp}" "${udp}" "${invalid}" | security_tunnel_has_both_listeners 192.0.2.1 4500; then
+      fail "Tunnel check accepted a second listener outside the VPN."
+    fi
+  done
 }
 
 test_common_env_helpers() {
@@ -576,22 +691,13 @@ test_common_env_helpers() {
     [[ "$(stat -c '%a' "${env_file}")" == 600 ]] || fail "Env repair did not restrict permissions."
     load_env_file "${env_file}"
     [[ "${COMMON_PATH}" == /srv/media && "${TZ}" == UTC ]] || fail "Repaired env file did not load cleanly."
-
-    local host
-    for host in "${LAN_HOST_FIXTURES[@]}" NAS.Local; do
-      host_is_lan_name "${host}" || fail "host_is_lan_name rejected LAN host ${host}."
-    done
-    for host in "${PUBLIC_HOST_FIXTURES[@]}"; do
-      ! host_is_lan_name "${host}" || fail "host_is_lan_name accepted public host ${host}."
-    done
-    [[ "$(url_origin_host 'http://nas.local:8090/')" == nas.local ]] || fail "url_origin_host kept the port."
-    [[ "$(url_origin_host 'http://[fd00::1]:8090')" == '[fd00::1]' ]] || fail "url_origin_host broke an IPv6 host."
   )
 }
 
 main() {
   require_command git
   require_command bash
+  require_command jq
   require_command shellcheck
   require_command yamllint
   require_command docker
@@ -599,8 +705,8 @@ main() {
   check_repo_safety
   lint_shell
   lint_yaml
-  validate_nginx
   validate_compose
+  validate_nginx
   test_data_scripts
 
   echo

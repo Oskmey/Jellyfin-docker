@@ -2,20 +2,35 @@
 
 Services use literal `:latest` image tags, except Gluetun, which uses `:v3` to follow its newest stable release instead of development builds. Pulls are manual, staged per service, and gated by release notes and runtime checks. Inspect the image actually pulled before deploying it: a floating tag can change after this document is written.
 
+## Retire the dashboard
+
+Use this procedure for a deployment that still runs Homarr and Glances. Keep image upgrades separate.
+
+1. In the previous checkout, record the [image checkpoint](#create-a-complete-checkpoint) and which services are running. Save the original Compose and nginx files, `.env` with all old keys, and the old Gluetun auth file outside Git with restricted access. Keep the previous checkout and images available for rollback.
+2. Run `docker compose stop` before copying any application data. Take a private snapshot of the stopped configuration directories, including retired services. If using the old backup command, verify the archive with `./scripts/stack.sh restore --dry-run --force --archive /path/to/archive.tar.gz`. Keep `--dry-run` to prevent changes to existing configs. If Seerr log symlinks prevent validation, keep a separate verified filesystem snapshot before continuing.
+3. Still in the previous checkout, remove only the stopped dashboard containers with `docker compose rm homarr glances`. Leave their data, media, downloads and other containers in place.
+4. Switch to the revised files in the same project directory. Keep the same Compose project name, storage paths, WireGuard settings and Seerr port. Remove obsolete dashboard and telemetry settings from the working `.env`. Confirm that local image tags match the recorded IDs before recreating anything.
+
+```bash
+./scripts/stack.sh doctor
+docker compose up -d --force-recreate --pull never gluetun qbittorrent
+docker compose up -d --no-deps --force-recreate --pull never nginx-proxy
+```
+
+Restart only the other services that were running with `docker compose start <service> ...`. Run the [functional checks](#deploy-one-stage) below. From the LAN, verify `/health` returns 200, `/` and `/homepage` return 404, and existing app bookmarks and the direct Seerr port work.
+
 ## Release snapshot: 2026-10-08
 
 | Service | Verified release/build behind the selected image |
 | --- | --- |
 | Jellyfin | [12.2](https://github.com/jellyfin/jellyfin/releases/tag/v12.2) |
 | Seerr (`jellyseerr`) | [v3.5.0](https://github.com/seerr-team/seerr/releases/tag/v3.5.0) |
-| Homarr | [v2.3.0](https://github.com/homarr-labs/homarr/releases/tag/v2.3.0) |
 | Sonarr | 4.0.20.3014-ls326 |
 | Radarr | 6.4.4.10685-ls319 |
 | Prowlarr | 2.6.5.5623-ls163 |
 | Bazarr | v1.6.2-ls367 |
 | qBittorrent | 5.2.4 / libtorrent 2.0.15, ls479 |
 | FlareSolverr | v3.5.2 |
-| Glances | v4.5.7, minimal image |
 | Gluetun | `v3` stable release tag (previously a `latest` master build) |
 | nginx | 1.31.6 mainline, October 6 rebuild |
 
@@ -26,8 +41,6 @@ Gluetun `latest` is a master build, so the stack uses its stable `v3` tag for th
 Review the release notes for the running and target versions. Update one service or one tightly coupled pair at a time; avoid a bulk `docker compose pull` followed by a bulk recreation.
 
 Jellyfin 12 requires a supported starting point of 10.10.7 or 10.11.x; older installations need the documented bridge upgrade first. Resolve usernames differing only by letter case before migration. Remove incompatible plugins, preserve their configuration where needed, and reinstall compatible releases afterward. For Intro Skipper, the verified stable 12.x release is [12.0.4.0](https://github.com/intro-skipper/intro-skipper/releases/tag/12.0/v12.0.4.0); check compatibility again at deployment. Run a full library scan after migration, then test login, library results, subtitles, direct playback, and hardware transcoding. See the [Jellyfin 12 migration notes](https://jellyfin.org/posts/jellyfin-release-12.0/).
-
-Homarr 1.x to 2.x migrates the default SQLite database automatically. Preserve the complete stopped AppData directory and the same encryption key before starting 2.x. An installation using MySQL needs the separately documented conversion procedure; do not apply the SQLite workflow to it. See [Homarr Docker migration guidance](https://homarr.dev/docs/getting-started/installation/docker/) and the [MySQL converter procedure](https://homarr.dev/docs/advanced/mysql-to-sqlite/).
 
 For Seerr, confirm that existing `Jellyseerr/Config` files are writable by the configured `PUID:PGID`. The previous official image defaults to UID 1000; setup does not automatically change existing ownership. Keep the existing service name and config directory.
 
@@ -49,14 +62,14 @@ docker compose images -q | sort -u | xargs -r docker image inspect \
   --format '{{.Id}} {{json .RepoDigests}}'
 ```
 
-Save the output outside Git alongside a copy of the corresponding Compose definition. Keep the old images available until validation completes. Back up `.env` and the Homarr encryption key separately with restricted access. Create a Homarr export while its UI is available, then stop all configuration writers and archive the full allowlisted configuration checkpoint:
+Save the output outside Git alongside a copy of the corresponding Compose definition. Keep the old images available until validation completes. Back up `.env` separately with restricted access. Stop all configuration writers before taking the backup.
 
 ```bash
 docker compose stop
 ./scripts/stack.sh backup
 ```
 
-Do not use a live raw SQLite copy as the migration checkpoint. Media and downloads are excluded; Gluetun auth is regenerated from the separately preserved key. See [`operations.md`](operations.md) for archive contents.
+Do not use a live raw SQLite copy as the migration checkpoint. The archive excludes media and downloads. See [`operations.md`](operations.md) for archive contents.
 
 ## Deploy one stage
 
@@ -84,13 +97,12 @@ Run the applicable gates before another pull:
 - Browser login and authenticated internal integrations for the upgraded app.
 - Sonarr/Radarr download-client tests, import paths, and hardlinks on an existing imported file; retain the shared `/data` mount.
 - Jellyfin wizard/login at `/jellyfin/web/index.html`, empty app Base URL, playback, subtitle and GPU checks. nginx continues stripping the prefix.
-- Homarr users, boards, encrypted integrations and telemetry; confirm the public board gained no private fields.
-- Gluetun mutation routes remain denied.
+- Gluetun’s control API remains bound to loopback in the shared VPN namespace with access denied by default.
 
-Healthchecks report liveness/readiness and startup dependencies gate only declared relationships. They do not restart an unhealthy process or replace these functional checks. Keep nginx's asset-copy startup behavior: it is an intentional NAS permission workaround.
+Healthchecks report liveness/readiness and startup dependencies gate only declared relationships. They do not restart an unhealthy process or replace these functional checks.
 
 ## Rollback after a migration
 
-Never downgrade only the image against migrated data. Stop configuration writers, preserve the failed state for diagnosis, validate the pre-stage archive with `scripts/stack.sh restore --dry-run`, and restore that checkpoint with the matching pre-stage image references/digests. Since the archive contains the whole allowlisted config checkpoint, align all restored apps with their recorded pre-stage images. `--force` is an explicit overwrite operation; use it only after the failed state is preserved and the restore paths are reviewed.
+Stop configuration writers, preserve the failed state for diagnosis and [validate the pre-stage archive](operations.md#backup-basics) with `--dry-run --force`. Review the restore paths before removing `--dry-run`. A real restore with `--force` replaces existing configurations. Restore the checkpoint with matching pre-stage images for every affected app. Never run older images against migrated data.
 
-Keep `.env` and its encryption key consistent with restored data, and regenerate required auth/config files through non-interactive setup when recovering on a new host. Recreate services, run the same gates, and retain the checkpoint until recovery is verified. A mutable `latest` tag is not a rollback identity.
+Restore the matching checkout, private `.env` and any configuration files required by that version. Recreate services, run the same gates, and retain the checkpoint until recovery is verified. A mutable `latest` tag is not a rollback identity.

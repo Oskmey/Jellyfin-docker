@@ -53,34 +53,25 @@ log_step() {
 }
 
 log_info() {
-  printf "%b\n" "${C_BLUE}[INFO]${C_RESET} $*"
+  printf "%b %s\n" "${C_BLUE}[INFO]${C_RESET}" "$*"
 }
 
 log_ok() {
-  printf "%b\n" "${C_GREEN}[ OK ]${C_RESET} $*"
+  printf "%b %s\n" "${C_GREEN}[ OK ]${C_RESET}" "$*"
 }
 
 log_skip() {
-  printf "%b\n" "${C_DIM}[SKIP]${C_RESET} $*"
+  printf "%b %s\n" "${C_DIM}[SKIP]${C_RESET}" "$*"
 }
 
-# Warnings go to stderr because helpers such as detect_render_gid run in
-# command substitutions.
+# Keep warnings separate from command output.
 log_warn() {
   WARNINGS=$((WARNINGS + 1))
-  printf "%b\n" "${C_YELLOW}[WARN]${C_RESET} $*" >&2
+  printf "%b %s\n" "${C_YELLOW}[WARN]${C_RESET}" "$*" >&2
 }
 
 log_err() {
-  printf "%b\n" "${C_RED}[ERR ]${C_RESET} $*" >&2
-}
-
-error() {
-  log_err "$*"
-}
-
-warn() {
-  log_warn "$*"
+  printf "%b %s\n" "${C_RED}[ERR ]${C_RESET}" "$*" >&2
 }
 
 fail() {
@@ -97,30 +88,29 @@ DOCKER_BIN="${DOCKER_BIN:-}"
 COMPOSE_CMD=()
 COMPOSE_CMD_DISPLAY=""
 REQUIRED_ENV_KEYS=(
-  COMMON_PATH TZ PUID PGID HOMARR_BASE_URL HOMARR_SECRET_ENCRYPTION_KEY
-  GLUETUN_CONTROL_API_KEY WIREGUARD_ADDRESSES WIREGUARD_PRIVATE_KEY
-  WIREGUARD_ALLOWED_IPS
+  COMMON_PATH TZ PUID PGID WIREGUARD_ADDRESSES WIREGUARD_PRIVATE_KEY
 )
+CONFIG_DIRS=(
+  Jellyfin/Config Jellyseerr/Config Sonarr/Config Radarr/Config
+  Prowlarr/Config Bazarr/Config Qbittorrent/Config
+)
+MEDIA_DIRS=(Data/downloads Data/tvshows Data/movies)
+STACK_DIRS=("${CONFIG_DIRS[@]}" "${MEDIA_DIRS[@]}" Jellyfin/Cache)
 TERRAMASTER_DOCKER_BIN="/Volume1/@apps/DockerEngine/dockerd/bin/docker"
 
-# Resolves values from .env (such as COMMON_PATH) against the repository root.
+# Paths in .env are relative to the repository. CLI arguments use the caller's
+# working directory, even when the script is invoked from another directory.
 resolve_path() {
-  local value="$1"
-  if [[ "${value}" = /* ]]; then
+  local value="$1" base="${2:-$REPO_ROOT}"
+  if [[ "${value}" == /* ]]; then
     printf '%s' "${value}"
   else
-    printf '%s' "${REPO_ROOT}/${value}"
+    printf '%s' "${base}/${value}"
   fi
 }
 
-# Resolves command-line paths against the caller's working directory.
 resolve_cli_path() {
-  local value="$1"
-  if [[ "${value}" = /* ]]; then
-    printf '%s' "${value}"
-  else
-    printf '%s' "${PWD}/${value}"
-  fi
+  resolve_path "$1" "${PWD}"
 }
 
 require_arg_value() {
@@ -152,39 +142,32 @@ detect_compose_command() {
   if [[ -n "${DOCKER_COMPOSE_BIN:-}" ]]; then
     [[ -x "${DOCKER_COMPOSE_BIN}" ]] || fail "DOCKER_COMPOSE_BIN is not executable: ${DOCKER_COMPOSE_BIN}"
     COMPOSE_CMD=("${DOCKER_COMPOSE_BIN}")
-    COMPOSE_CMD_DISPLAY="${DOCKER_COMPOSE_BIN}"
-    return
-  fi
-
-  if resolve_docker_bin && "${DOCKER_BIN}" compose version >/dev/null 2>&1; then
+  elif resolve_docker_bin && "${DOCKER_BIN}" compose version >/dev/null 2>&1; then
     COMPOSE_CMD=("${DOCKER_BIN}" compose)
-    COMPOSE_CMD_DISPLAY="${DOCKER_BIN} compose"
-    return
-  fi
-
-  if command -v docker-compose >/dev/null 2>&1; then
+  elif command -v docker-compose >/dev/null 2>&1; then
     COMPOSE_CMD=("$(command -v docker-compose)")
-    COMPOSE_CMD_DISPLAY="${COMPOSE_CMD[0]}"
-    return
-  fi
-
-  if [[ -n "${DOCKER_BIN:-}" && -x "$(dirname "${DOCKER_BIN}")/docker-compose" ]]; then
+  elif [[ -n "${DOCKER_BIN}" && -x "$(dirname "${DOCKER_BIN}")/docker-compose" ]]; then
     COMPOSE_CMD=("$(dirname "${DOCKER_BIN}")/docker-compose")
-    COMPOSE_CMD_DISPLAY="${COMPOSE_CMD[0]}"
-    return
+  else
+    fail "Docker Compose is not available. Set DOCKER_COMPOSE_BIN, or install docker compose/docker-compose."
   fi
-
-  fail "Docker Compose is not available. Set DOCKER_COMPOSE_BIN, or install docker compose/docker-compose."
+  COMPOSE_CMD_DISPLAY="${COMPOSE_CMD[*]}"
 }
 
 run_compose() {
   (
     cd "${REPO_ROOT}" || exit
-    "${COMPOSE_CMD[@]}" "$@"
+    "${COMPOSE_CMD[@]}" --env-file "${ENV_FILE}" "$@"
   )
 }
 
+validate_compose() {
+  run_compose config >/dev/null || fail "Docker Compose configuration validation failed."
+  log_ok "Compose config validates (${COMPOSE_CMD_DISPLAY})."
+}
+
 env_file_has_crlf() {
+  # Here and in the normalization below, only a CR at line end is a CRLF.
   LC_ALL=C grep -q $'\r$' "$1"
 }
 
@@ -202,7 +185,7 @@ normalize_env_file_line_endings() {
     fail "Failed to replace ${env_path} after line ending normalization."
   fi
 
-  warn "Detected Windows line endings in ${env_path}; converted to Unix LF."
+  log_warn "Detected Windows line endings in ${env_path}; converted to Unix LF."
 }
 
 env_file_permissions_are_restricted() {
@@ -210,9 +193,9 @@ env_file_permissions_are_restricted() {
   local mode
 
   [[ -f "${env_path}" ]] || return 0
-  if [[ "$(uname -s 2>/dev/null)" =~ ^(MINGW|MSYS|CYGWIN) ]]; then
-    return 0
-  fi
+  case "$(uname -s 2>/dev/null)" in
+    MINGW*|MSYS*|CYGWIN*) return 0 ;;
+  esac
 
   mode="$(stat -c '%a' "${env_path}" 2>/dev/null || true)"
   [[ -n "${mode}" ]] || return 0
@@ -223,7 +206,7 @@ ensure_env_file_permissions() {
   local env_path="$1"
 
   [[ -f "${env_path}" ]] || return 0
-  chmod 600 "${env_path}" 2>/dev/null || warn "Failed to restrict permissions on ${env_path}; secure it manually."
+  chmod 600 "${env_path}" 2>/dev/null || log_warn "Failed to restrict permissions on ${env_path}; secure it manually."
 }
 
 # Repairs line endings and permissions when fix is 1; otherwise only warns.
@@ -231,11 +214,12 @@ prepare_env_file() {
   local env_path="$1"
   local fix="$2"
 
+  [[ -f "${env_path}" ]] || fail "Missing env file: ${env_path}"
   if env_file_has_crlf "${env_path}"; then
     if [[ "${fix}" -eq 1 ]]; then
       normalize_env_file_line_endings "${env_path}"
     else
-      warn "Detected Windows line endings in ${env_path}; rerun with --fix-env to convert to Unix LF."
+      log_warn "Detected Windows line endings in ${env_path}; rerun with --fix-env to convert to Unix LF."
     fi
   fi
 
@@ -243,7 +227,7 @@ prepare_env_file() {
     if [[ "${fix}" -eq 1 ]]; then
       ensure_env_file_permissions "${env_path}"
     else
-      warn "${env_path} permissions are broader than 600; rerun with --fix-env to tighten them when supported."
+      log_warn "${env_path} permissions are broader than 600; rerun with --fix-env to tighten them when supported."
     fi
   fi
 }
@@ -258,107 +242,58 @@ load_env_file() {
   set +a
 }
 
-# Backup and restore read only COMMON_PATH/PUID/PGID, so they refuse CRLF
-# files instead of loading paths with a trailing carriage return.
-load_env_file_strict() {
-  local env_path="$1"
+# A CR in COMMON_PATH could select the wrong source or restore destination.
+load_archive_env() {
+  [[ -f "${ENV_FILE}" ]] || fail "Missing env file: ${ENV_FILE}"
+  ! env_file_has_crlf "${ENV_FILE}" || fail "${ENV_FILE} has Windows line endings. Run scripts/stack.sh doctor --fix-env first."
+  load_env_file "${ENV_FILE}"
+  [[ -n "${COMMON_PATH:-}" ]] || fail "COMMON_PATH is missing in ${ENV_FILE}"
+  COMMON_PATH="$(resolve_path "${COMMON_PATH}")"
+  [[ -d "${COMMON_PATH}" ]] || fail "COMMON_PATH does not exist: ${COMMON_PATH}"
+}
 
-  [[ -f "${env_path}" ]] || fail "Missing env file: ${env_path}"
-  ! env_file_has_crlf "${env_path}" || fail "${env_path} has Windows line endings; run scripts/stack.sh doctor --fix-env first."
-  load_env_file "${env_path}"
+render_group_gid() {
+  if command -v getent >/dev/null 2>&1; then
+    getent group render | awk -F: '{print $3}' || true
+  fi
 }
 
 detect_render_gid() {
-  local device_gid
-  local named_gid=""
-
-  if command -v getent >/dev/null 2>&1 && getent group render >/dev/null 2>&1; then
-    named_gid="$(getent group render | awk -F: '{print $3}')"
-  fi
-
-  if [[ -e /dev/dri/renderD128 ]] && device_gid="$(stat -c '%g' /dev/dri/renderD128 2>/dev/null)"; then
-    if [[ -n "${named_gid}" && "${named_gid}" != "${device_gid}" ]]; then
-      warn "The render group GID (${named_gid}) differs from renderD128 (${device_gid}); using the device GID."
-    fi
-    printf '%s' "${device_gid}"
+  local named_gid
+  if [[ -e /dev/dri/renderD128 ]] && stat -c '%g' /dev/dri/renderD128 2>/dev/null; then
     return
   fi
-
+  named_gid="$(render_group_gid)"
   printf '%s' "${named_gid:-109}"
 }
 
 apply_env_defaults() {
   BIND_IP="${BIND_IP:-0.0.0.0}"
+  NGINX_PORT="${NGINX_PORT:-8090}"
+  JELLYSEERR_PORT="${JELLYSEERR_PORT:-5055}"
   WIREGUARD_ALLOWED_IPS="${WIREGUARD_ALLOWED_IPS:-0.0.0.0/0}"
   JELLYFIN_RENDER_GID="${JELLYFIN_RENDER_GID:-$(detect_render_gid)}"
   LOG_MAX_SIZE="${LOG_MAX_SIZE:-10m}"
   LOG_MAX_FILE="${LOG_MAX_FILE:-3}"
-  HOMARR_BASE_URL="${HOMARR_BASE_URL:-http://localhost:${NGINX_PORT:-8090}}"
+  SERVER_COUNTRIES="${SERVER_COUNTRIES:-Sweden}"
+}
+
+is_decimal() {
+  [[ -n "$1" && "$1" != *[!0-9]* ]]
+}
+
+validate_integer() {
+  local key="$1"
+  is_decimal "${!key:-}" || fail "${key} must be numeric in ${ENV_FILE}."
 }
 
 validate_port() {
   local key="$1"
   local value="${!key:-}"
-
-  [[ -n "${value}" ]] || return 0
-  [[ "${value}" =~ ^[0-9]+$ ]] || fail "${key} must be a numeric port: ${value}"
-  (( value >= 1 && value <= 65535 )) || fail "${key} must be between 1 and 65535: ${value}"
-}
-
-validate_integer() {
-  local key="$1"
-  local value="${!key:-}"
-
-  [[ -n "${value}" ]] || fail "${key} is missing in ${ENV_FILE}"
-  [[ "${value}" =~ ^[0-9]+$ ]] || fail "${key} must be numeric: ${value}"
-}
-
-# Mirrors the $lan_host map in nginx/conf.d/default.conf, which answers 421 to
-# any other host name.
-host_is_lan_name() {
-  local host="${1,,}"
-
-  [[ "${host}" == localhost ||
-    "${host}" =~ ^[0-9.]+$ ||
-    "${host}" =~ ^\[[0-9a-f:.]+\]$ ||
-    "${host}" =~ ^[a-z0-9-]+$ ||
-    "${host}" =~ \.(local|lan|home|home\.arpa|internal|localdomain)$ ]]
-}
-
-# Prints the host of an origin such as http://nas.local:8090/ or http://[::1]:8090.
-url_origin_host() {
-  local host="${1#*://}"
-
-  host="${host%/}"
-  if [[ "${host}" == \[* ]]; then
-    printf '%s]' "${host%%]*}"
-  else
-    printf '%s' "${host%%:*}"
+  # Limit the length before arithmetic, and treat leading zeros as decimal.
+  if ! is_decimal "${value}" || (( ${#value} > 5 || 10#${value} < 1 || 10#${value} > 65535 )); then
+    fail "${key} must be a numeric port between 1 and 65535: ${value}"
   fi
-}
-
-validate_http_url() {
-  local key="$1"
-  local value="${!key:-}"
-  local host
-
-  [[ -n "${value}" ]] || return 0
-  if [[ "${key}" == HOMARR_BASE_URL ]]; then
-    [[ "${value}" =~ ^https?://[^/?#@[:space:]]+/?$ && "${value}" != *\\* ]] ||
-      fail "HOMARR_BASE_URL must be an http:// or https:// origin, optionally ending in /, without credentials, a path, query, or fragment."
-    host="$(url_origin_host "${value}")"
-    host_is_lan_name "${host}" ||
-      warn "HOMARR_BASE_URL host ${host} is not a local name, so nginx will answer 421. Use the NAS IP or a .local/.lan name, or add the domain to the lan_host map in nginx/conf.d/default.conf."
-    return 0
-  fi
-  [[ "${value}" =~ ^https?://[^[:space:]]+$ ]] || fail "${key} must start with http:// or https:// and contain no spaces: ${value}"
-}
-
-validate_hex_secret() {
-  local key="$1"
-  local value="${!key:-}"
-
-  [[ "${value}" =~ ^[[:xdigit:]]{64}$ ]] || fail "${key} must contain exactly 64 hexadecimal characters."
 }
 
 # Reports every missing key before failing, then validates value formats.
@@ -366,10 +301,9 @@ validate_required_env() {
   local key
   local missing=0
 
-  apply_env_defaults
   for key in "${REQUIRED_ENV_KEYS[@]}"; do
     if [[ -z "${!key:-}" ]]; then
-      error "${key} is missing in ${ENV_FILE}"
+      log_err "${key} is missing in ${ENV_FILE}"
       missing=1
     fi
   done
@@ -380,10 +314,6 @@ validate_required_env() {
   validate_integer "JELLYFIN_RENDER_GID"
   validate_port "NGINX_PORT"
   validate_port "JELLYSEERR_PORT"
-  validate_http_url "HOMARR_BASE_URL"
-  validate_http_url "JELLYSEERR_EXTERNAL_URL"
-  validate_hex_secret "HOMARR_SECRET_ENCRYPTION_KEY"
-  validate_hex_secret "GLUETUN_CONTROL_API_KEY"
 }
 
 # ---------------------------------------------------------------------------
@@ -392,10 +322,8 @@ validate_required_env() {
 
 SETUP_ENV_KEYS=(
   COMMON_PATH TZ PUID PGID JELLYFIN_RENDER_GID BIND_IP NGINX_PORT
-  HOMARR_BASE_URL HOMARR_SECRET_ENCRYPTION_KEY GLUETUN_CONTROL_API_KEY
-  JELLYSEERR_PORT LOG_MAX_SIZE LOG_MAX_FILE JELLYSEERR_EXTERNAL_URL
-  SERVER_COUNTRIES WIREGUARD_ADDRESSES WIREGUARD_PRIVATE_KEY
-  WIREGUARD_ALLOWED_IPS
+  JELLYSEERR_PORT LOG_MAX_SIZE LOG_MAX_FILE SERVER_COUNTRIES
+  WIREGUARD_ADDRESSES WIREGUARD_PRIVATE_KEY WIREGUARD_ALLOWED_IPS
 )
 SETUP_DIR_CREATED=0
 SETUP_DIR_REUSED=0
@@ -404,8 +332,8 @@ setup_usage() {
   cat <<USAGE
 Usage: scripts/stack.sh setup [options]
 
-Generates .env, creates only missing data and configuration folders, writes the
-restricted Gluetun telemetry policy and Glances config, and validates Compose.
+Generates or reuses .env, validates Compose, and creates only missing data and
+configuration folders.
 
 Options:
   --non-interactive   Validate and use an existing env file without prompts.
@@ -472,216 +400,134 @@ setup_mask_value() {
   printf '%s****%s' "${value:0:4}" "${value: -4}"
 }
 
-setup_generate_hex_secret() {
-  if command -v openssl >/dev/null 2>&1; then
-    openssl rand -hex 32
-    return
-  fi
-
-  [[ -r /dev/urandom ]] || fail "Cannot generate secrets: openssl is unavailable and /dev/urandom is not readable."
-  od -An -N32 -tx1 /dev/urandom | tr -d ' \n'
-}
-
-setup_validate_env_value() {
-  local key="$1"
-  local value="$2"
-
-  [[ "${value}" != *"'"* && "${value}" != *$'\n'* && "${value}" != *$'\r'* ]] ||
-    fail "${key} cannot contain single quotes or line breaks in an env file."
-}
-
 setup_validate_env_serialization() {
-  local key
+  local key value
+  # The same single-quoted assignments must load literally in Bash and Compose.
   for key in "${SETUP_ENV_KEYS[@]}"; do
-    setup_validate_env_value "${key}" "${!key-}"
+    value="${!key-}"
+    [[ "${value}" != *"'"* && "${value}" != *$'\n'* && "${value}" != *$'\r'* ]] ||
+      fail "${key} cannot contain single quotes or line breaks in an env file."
   done
 }
 
-setup_upsert_env_value() {
-  local key="$1"
-  local value="$2"
-  local tmp_file
+setup_prompt_value() {
+  local key="$1" default="${!1-}" prompt="$1" value
+  local options=()
+  if [[ "${key}" == WIREGUARD_PRIVATE_KEY ]]; then
+    options+=(-s)
+    if [[ -n "${default}" ]]; then
+      prompt+=" [$(setup_mask_value "${default}"), Enter keeps it]"
+    fi
+  elif [[ -n "${default}" ]]; then
+    prompt+=" [${default}]"
+  fi
 
-  setup_validate_env_value "${key}" "${value}"
-  [[ -f "${ENV_FILE}" ]] || return 0
-  tmp_file="$(mktemp "${ENV_FILE}.tmp.XXXXXX")" || fail "Failed to create temporary env file."
-  if ! ENV_UPDATE_KEY="${key}" ENV_UPDATE_LINE="${key}='${value}'" awk '
-    BEGIN { key=ENVIRON["ENV_UPDATE_KEY"]; line=ENVIRON["ENV_UPDATE_LINE"] }
-    $0 ~ "^" key "=" { print line; found=1; next }
+  while true; do
+    read -r "${options[@]}" -p "${prompt}: " value || fail "No answer received for ${key}."
+    if [[ "${key}" == WIREGUARD_PRIVATE_KEY && -t 0 ]]; then
+      printf '\n' >&2
+    fi
+    value="${value:-$default}"
+    [[ -n "${value}" ]] && break
+  done
+  export "${key}=${value}"
+}
+
+setup_interactive_collect() {
+  local key
+  COMMON_PATH="${COMMON_PATH:-./data}"
+  if [[ -z "${TZ:-}" && -r /etc/timezone ]]; then
+    TZ="$(< /etc/timezone)"
+  fi
+  TZ="${TZ:-UTC}"
+  PUID="${PUID:-$(id -u)}"
+  PGID="${PGID:-$(id -g)}"
+
+  printf "%b\n" "${C_BOLD}Environment Setup${C_RESET}"
+  for key in "${SETUP_ENV_KEYS[@]}"; do
+    if [[ "${key}" == WIREGUARD_ADDRESSES ]]; then
+      printf "\n%b\n" "${C_BOLD}Required WireGuard Settings${C_RESET}"
+    fi
+    setup_prompt_value "${key}"
+  done
+}
+
+setup_print_summary() {
+  local key value
+  printf "\n%b\n" "${C_BOLD}Configuration Summary${C_RESET}"
+  for key in "${SETUP_ENV_KEYS[@]}"; do
+    value="${!key}"
+    case "${key}" in
+      WIREGUARD_ADDRESSES|WIREGUARD_PRIVATE_KEY) value="$(setup_mask_value "${value}")" ;;
+    esac
+    printf "  %-24s %s\n" "${key}" "${value}"
+  done
+  printf "  %-24s %s\n" "COMMON_PATH (absolute)" "$(resolve_path "${COMMON_PATH}")"
+}
+
+setup_render_env() {
+  local key
+  printf '%s\n' '# Generated by scripts/stack.sh setup' || return 1
+  for key in "${SETUP_ENV_KEYS[@]}"; do
+    printf "%s='%s'\n" "${key}" "${!key}" || return 1
+  done
+}
+
+setup_render_existing_env() {
+  # Keep comments, local overrides and unused keys when filling a missing GID.
+  awk -F= -v line="JELLYFIN_RENDER_GID='${JELLYFIN_RENDER_GID}'" '
+    $1 == "JELLYFIN_RENDER_GID" { print line; found=1; next }
     { print }
     END { if (!found) print line }
-  ' "${ENV_FILE}" > "${tmp_file}"; then
-    rm -f "${tmp_file}"
-    fail "Failed to update ${key} in ${ENV_FILE}."
-  fi
-  if ! chmod 0600 "${tmp_file}" || ! mv "${tmp_file}" "${ENV_FILE}"; then
-    rm -f "${tmp_file}"
-    fail "Failed to replace ${ENV_FILE}."
-  fi
-}
-
-setup_ensure_generated_secrets() {
-  local persist="${1:-1}"
-  local homarr_url_generated=0
-  local homarr_generated=0
-  local gluetun_generated=0
-  local render_gid_generated=0
-
-  if [[ -z "${JELLYFIN_RENDER_GID:-}" ]]; then
-    JELLYFIN_RENDER_GID="$(detect_render_gid)"
-    export JELLYFIN_RENDER_GID
-    render_gid_generated=1
-  fi
-
-  if [[ -z "${HOMARR_BASE_URL:-}" ]]; then
-    HOMARR_BASE_URL="http://localhost:${NGINX_PORT:-8090}"
-    export HOMARR_BASE_URL
-    homarr_url_generated=1
-  fi
-  if [[ -z "${HOMARR_SECRET_ENCRYPTION_KEY:-}" || "${HOMARR_SECRET_ENCRYPTION_KEY}" == "GENERATE_WITH_SETUP" ]]; then
-    HOMARR_SECRET_ENCRYPTION_KEY="$(setup_generate_hex_secret)"
-    export HOMARR_SECRET_ENCRYPTION_KEY
-    homarr_generated=1
-  fi
-  if [[ -z "${GLUETUN_CONTROL_API_KEY:-}" || "${GLUETUN_CONTROL_API_KEY}" == "GENERATE_WITH_SETUP" ]]; then
-    GLUETUN_CONTROL_API_KEY="$(setup_generate_hex_secret)"
-    export GLUETUN_CONTROL_API_KEY
-    gluetun_generated=1
-  fi
-
-  validate_hex_secret "HOMARR_SECRET_ENCRYPTION_KEY"
-  validate_hex_secret "GLUETUN_CONTROL_API_KEY"
-
-  [[ "${persist}" -eq 1 ]] || return 0
-  validate_required_env
-  setup_validate_env_serialization
-
-  if [[ "${render_gid_generated}" -eq 1 ]]; then
-    setup_upsert_env_value "JELLYFIN_RENDER_GID" "${JELLYFIN_RENDER_GID}"
-    log_ok "Stored detected JELLYFIN_RENDER_GID (${JELLYFIN_RENDER_GID})."
-  fi
-  if [[ "${homarr_url_generated}" -eq 1 ]]; then
-    setup_upsert_env_value "HOMARR_BASE_URL" "${HOMARR_BASE_URL}"
-    log_ok "Added default HOMARR_BASE_URL (${HOMARR_BASE_URL}); update it if clients use another LAN hostname."
-  fi
-  if [[ "${homarr_generated}" -eq 1 ]]; then
-    setup_upsert_env_value "HOMARR_SECRET_ENCRYPTION_KEY" "${HOMARR_SECRET_ENCRYPTION_KEY}"
-    log_ok "Generated and stored HOMARR_SECRET_ENCRYPTION_KEY ($(setup_mask_value "${HOMARR_SECRET_ENCRYPTION_KEY}"))."
-  fi
-  if [[ "${gluetun_generated}" -eq 1 ]]; then
-    setup_upsert_env_value "GLUETUN_CONTROL_API_KEY" "${GLUETUN_CONTROL_API_KEY}"
-    log_ok "Generated and stored GLUETUN_CONTROL_API_KEY ($(setup_mask_value "${GLUETUN_CONTROL_API_KEY}"))."
-  fi
-}
-
-setup_source_env_file() {
-  local env_path="$1"
-
-  [[ -f "${env_path}" ]] || fail "Missing env file: ${env_path}"
-  prepare_env_file "${env_path}" 1
-  load_env_file "${env_path}"
-}
-
-setup_prompt_default() {
-  local prompt="$1"
-  local default="$2"
-  local value
-
-  if [[ -n "${default}" ]]; then
-    read -r -p "${prompt} [${default}]: " value
-  else
-    read -r -p "${prompt}: " value
-  fi
-
-  if [[ -z "${value}" ]]; then
-    value="${default}"
-  fi
-  printf '%s' "${value}"
-}
-
-setup_prompt_required() {
-  local prompt="$1"
-  local default="$2"
-  local value=""
-
-  while [[ -z "${value}" ]]; do
-    if [[ -n "${default}" ]]; then
-      read -r -p "${prompt} [${default}]: " value
-      if [[ -z "${value}" ]]; then
-        value="${default}"
-      fi
-    else
-      read -r -p "${prompt}: " value
-    fi
-  done
-
-  printf '%s' "${value}"
-}
-
-setup_prompt_secret_required() {
-  local prompt="$1"
-  local default="$2"
-  local value=""
-
-  while [[ -z "${value}" ]]; do
-    if [[ -n "${default}" ]]; then
-      read -r -s -p "${prompt} [$(setup_mask_value "${default}"), Enter keeps it]: " value
-    else
-      read -r -s -p "${prompt}: " value
-    fi
-    [[ ! -t 0 ]] || printf '\n' >&2
-    if [[ -z "${value}" ]]; then
-      value="${default}"
-    fi
-  done
-
-  printf '%s' "${value}"
+  ' "${ENV_FILE}"
 }
 
 setup_write_env_file() {
-  local key
-  local tmp_file
-
-  validate_required_env
-  setup_validate_env_serialization
+  local render="$1" tmp_file
   tmp_file="$(mktemp "${ENV_FILE}.tmp.XXXXXX")" || fail "Failed to create temporary env file."
-  if ! (
-    printf '%s\n' '# Generated by scripts/stack.sh setup' || exit 1
-    for key in "${SETUP_ENV_KEYS[@]}"; do
-      printf "%s='%s'\n" "${key}" "${!key-}" || exit 1
-    done
-  ) > "${tmp_file}"; then
+  if ! "${render}" > "${tmp_file}" || ! chmod 0600 "${tmp_file}" || ! mv "${tmp_file}" "${ENV_FILE}"; then
     rm -f "${tmp_file}"
     fail "Failed to write ${ENV_FILE}."
-  fi
-  if ! chmod 0600 "${tmp_file}" || ! mv "${tmp_file}" "${ENV_FILE}"; then
-    rm -f "${tmp_file}"
-    fail "Failed to replace ${ENV_FILE}."
   fi
   log_ok "Wrote ${ENV_FILE}"
 }
 
-setup_print_summary() {
-  printf "\n"
-  printf "%b\n" "${C_BOLD}Configuration Summary${C_RESET}"
-  printf "  %-24s %s\n" "COMMON_PATH" "${COMMON_PATH}"
-  printf "  %-24s %s\n" "COMMON_PATH (absolute)" "$(resolve_path "${COMMON_PATH}")"
-  printf "  %-24s %s\n" "TZ" "${TZ}"
-  printf "  %-24s %s\n" "PUID/PGID" "${PUID}/${PGID}"
-  printf "  %-24s %s\n" "JELLYFIN_RENDER_GID" "${JELLYFIN_RENDER_GID}"
-  printf "  %-24s %s\n" "BIND_IP" "${BIND_IP}"
-  printf "  %-24s %s\n" "NGINX_PORT" "${NGINX_PORT}"
-  printf "  %-24s %s\n" "HOMARR_BASE_URL" "${HOMARR_BASE_URL}"
-  printf "  %-24s %s\n" "HOMARR_SECRET_KEY" "$(setup_mask_value "${HOMARR_SECRET_ENCRYPTION_KEY}")"
-  printf "  %-24s %s\n" "GLUETUN_CONTROL_KEY" "$(setup_mask_value "${GLUETUN_CONTROL_API_KEY}")"
-  printf "  %-24s %s\n" "JELLYSEERR_PORT" "${JELLYSEERR_PORT}"
-  printf "  %-24s %s\n" "LOG_MAX_SIZE" "${LOG_MAX_SIZE}"
-  printf "  %-24s %s\n" "LOG_MAX_FILE" "${LOG_MAX_FILE}"
-  printf "  %-24s %s\n" "JELLYSEERR_EXTERNAL_URL" "${JELLYSEERR_EXTERNAL_URL}"
-  printf "  %-24s %s\n" "SERVER_COUNTRIES" "${SERVER_COUNTRIES}"
-  printf "  %-24s %s\n" "WIREGUARD_ADDRESSES" "$(setup_mask_value "${WIREGUARD_ADDRESSES}")"
-  printf "  %-24s %s\n" "WIREGUARD_PRIVATE_KEY" "$(setup_mask_value "${WIREGUARD_PRIVATE_KEY}")"
-  printf "  %-24s %s\n" "WIREGUARD_ALLOWED_IPS" "${WIREGUARD_ALLOWED_IPS}"
+setup_confirm() {
+  local answer
+  read -r -p "$1 [Y/n]: " answer || fail "Setup cancelled."
+  [[ -z "${answer}" || "${answer}" == [Yy] ]]
+}
+
+setup_configure_env() {
+  local non_interactive="$1" force="$2" reuse=0 persist_gid=0
+  if [[ -f "${ENV_FILE}" || "${non_interactive}" == 1 ]]; then
+    prepare_env_file "${ENV_FILE}" 1
+    load_env_file "${ENV_FILE}"
+    if (( non_interactive )) || { (( ! force )) && setup_confirm "${ENV_FILE} exists. Reuse and validate current values?"; }; then
+      reuse=1
+    fi
+  fi
+
+  if (( reuse )) && [[ -z "${JELLYFIN_RENDER_GID:-}" ]]; then
+    persist_gid=1
+  fi
+  apply_env_defaults
+  if (( ! reuse )); then
+    setup_interactive_collect
+  fi
+  validate_required_env
+  setup_validate_env_serialization
+
+  if (( ! reuse )); then
+    setup_print_summary
+    setup_confirm "Continue with these settings?" || fail "Setup cancelled by user."
+    setup_write_env_file setup_render_env
+  elif (( persist_gid )); then
+    export JELLYFIN_RENDER_GID
+    setup_write_env_file setup_render_existing_env
+    log_ok "Stored detected JELLYFIN_RENDER_GID (${JELLYFIN_RENDER_GID})."
+  fi
+  log_ok "Required env values are present."
 }
 
 setup_ensure_directory() {
@@ -713,165 +559,31 @@ setup_print_final_summary() {
   printf "  %-24s %s\n" "Failures" "${FAILURES}"
 }
 
-setup_create_directories() {
-  local base_path
-  local dir
-  base_path="$(resolve_path "${COMMON_PATH}")"
-
-  if [[ -d "${base_path}/Downloads" || -d "${base_path}/Sonarr/tvshows" || -d "${base_path}/Radarr/movies" ]]; then
-    fail "Legacy media layout detected; move Downloads to Data/downloads, Sonarr/tvshows to Data/tvshows, and Radarr/movies to Data/movies before running setup."
+check_media_layout() {
+  local base="$1" dir
+  if [[ -d "${base}/Downloads" || -d "${base}/Sonarr/tvshows" || -d "${base}/Radarr/movies" ]]; then
+    for dir in "${MEDIA_DIRS[@]}"; do
+      [[ ! -d "${base}/${dir}" ]] || fail "Both legacy and Data media paths exist under ${base}. Resolve the layout before continuing."
+    done
+    fail "Legacy media layout detected. Move Downloads to Data/downloads, Sonarr/tvshows to Data/tvshows, and Radarr/movies to Data/movies before continuing."
   fi
+}
 
-  local dirs=(
-    "${base_path}/Qbittorrent/Config"
-    "${base_path}/Data/downloads"
-    "${base_path}/Data/tvshows"
-    "${base_path}/Data/movies"
-    "${base_path}/Sonarr/Config"
-    "${base_path}/Radarr/Config"
-    "${base_path}/Prowlarr/Config"
-    "${base_path}/Jellyfin/Config"
-    "${base_path}/Jellyfin/Cache"
-    "${base_path}/Jellyseerr/Config"
-    "${base_path}/Bazarr/Config"
-    "${base_path}/Homarr/AppData"
-    "${base_path}/Glances"
-    "${base_path}/Gluetun/Auth"
-  )
-
+setup_create_directories() {
+  local base_path dir
+  base_path="$(resolve_path "${COMMON_PATH}")"
+  check_media_layout "${base_path}"
   log_info "COMMON_PATH resolved to: ${base_path}"
   setup_ensure_directory "${base_path}"
-
-  log_info "Ensuring media and config folders..."
-  for dir in "${dirs[@]}"; do
-    setup_ensure_directory "${dir}"
+  for dir in "${STACK_DIRS[@]}"; do
+    setup_ensure_directory "${base_path}/${dir}"
   done
-  log_ok "Folder checks complete (${#dirs[@]} targets)."
-}
-
-setup_write_gluetun_auth_config() {
-  local base_path
-  local auth_file
-  local temp_file
-
-  base_path="$(resolve_path "${COMMON_PATH}")"
-  auth_file="${base_path}/Gluetun/Auth/config.toml"
-  temp_file="$(mktemp "${auth_file}.tmp.XXXXXX")" || fail "Failed to create temporary Gluetun auth config."
-
-  if ! printf '%s\n' \
-    '[[roles]]' \
-    'name = "homarr-read-only"' \
-    'routes = ["GET /v1/vpn/status", "GET /v1/dns/status", "GET /v1/publicip/ip"]' \
-    'auth = "apikey"' \
-    "apikey = \"${GLUETUN_CONTROL_API_KEY}\"" > "${temp_file}"; then
-    rm -f "${temp_file}"
-    fail "Failed to render Gluetun auth config."
-  fi
-
-  chown "${PUID}:${PGID}" "${temp_file}" || fail "Failed to set Gluetun auth config ownership."
-  chmod 0600 "${temp_file}" || fail "Failed to restrict Gluetun auth config permissions."
-  mv "${temp_file}" "${auth_file}" || fail "Failed to install Gluetun auth config."
-  log_ok "Installed restricted Gluetun control-server auth config: ${auth_file}"
-}
-
-setup_write_glances_config() {
-  local base_path
-  local config_file
-  local temp_file
-
-  base_path="$(resolve_path "${COMMON_PATH}")"
-  config_file="${base_path}/Glances/glances.conf"
-  temp_file="$(mktemp "${config_file}.tmp.XXXXXX")" || fail "Failed to create temporary Glances config."
-
-  if ! printf '%s\n' \
-    '[outputs]' \
-    'webui_allowed_hosts=glances,localhost,127.0.0.1' > "${temp_file}"; then
-    rm -f "${temp_file}"
-    fail "Failed to render Glances config."
-  fi
-
-  chown "${PUID}:${PGID}" "${temp_file}" || fail "Failed to set Glances config ownership."
-  chmod 0644 "${temp_file}" || fail "Failed to set Glances config permissions."
-  mv "${temp_file}" "${config_file}" || fail "Failed to install Glances config."
-  log_ok "Installed internal-only Glances web API config: ${config_file}"
-}
-
-setup_run_preflight() {
-  log_info "Running docker compose preflight validation..."
-  run_compose --env-file "${ENV_FILE}" config > /dev/null
-  log_ok "Compose preflight passed (${COMPOSE_CMD_DISPLAY})."
-}
-
-setup_interactive_collect() {
-  local default_tz="UTC"
-  local default_host="localhost"
-  if [[ -f /etc/timezone ]]; then
-    default_tz="$(< /etc/timezone)"
-  fi
-  if command -v hostname >/dev/null 2>&1; then
-    default_host="$(hostname -f 2>/dev/null || hostname 2>/dev/null || printf 'localhost')"
-  fi
-
-  local default_common_path="${COMMON_PATH:-./data}"
-  local default_tz_value="${TZ:-${default_tz}}"
-  local default_puid="${PUID:-$(id -u)}"
-  local default_pgid="${PGID:-$(id -g)}"
-  local default_render_gid="${JELLYFIN_RENDER_GID:-$(detect_render_gid)}"
-  local default_bind_ip="${BIND_IP:-0.0.0.0}"
-  local default_nginx_port="${NGINX_PORT:-8090}"
-  local default_homarr_base_url="${HOMARR_BASE_URL:-http://${default_host}:${default_nginx_port}}"
-  local default_jellyseerr_port="${JELLYSEERR_PORT:-5055}"
-  local default_log_max_size="${LOG_MAX_SIZE:-10m}"
-  local default_log_max_file="${LOG_MAX_FILE:-3}"
-  local default_server_countries="${SERVER_COUNTRIES:-Sweden}"
-  local default_allowed_ips="${WIREGUARD_ALLOWED_IPS:-0.0.0.0/0}"
-  local jellyseerr_external_url_default=""
-
-  printf "%b\n" "${C_BOLD}Environment Setup${C_RESET}"
-
-  COMMON_PATH="$(setup_prompt_default "COMMON_PATH" "${default_common_path}")"
-  TZ="$(setup_prompt_default "TZ" "${default_tz_value}")"
-  PUID="$(setup_prompt_default "PUID" "${default_puid}")"
-  PGID="$(setup_prompt_default "PGID" "${default_pgid}")"
-  JELLYFIN_RENDER_GID="$(setup_prompt_default "JELLYFIN_RENDER_GID" "${default_render_gid}")"
-  BIND_IP="$(setup_prompt_default "BIND_IP" "${default_bind_ip}")"
-  NGINX_PORT="$(setup_prompt_default "NGINX_PORT" "${default_nginx_port}")"
-  HOMARR_BASE_URL="$(setup_prompt_default "HOMARR_BASE_URL" "${default_homarr_base_url}")"
-  JELLYSEERR_PORT="$(setup_prompt_default "JELLYSEERR_PORT" "${default_jellyseerr_port}")"
-  LOG_MAX_SIZE="$(setup_prompt_default "LOG_MAX_SIZE" "${default_log_max_size}")"
-  LOG_MAX_FILE="$(setup_prompt_default "LOG_MAX_FILE" "${default_log_max_file}")"
-  jellyseerr_external_url_default="${JELLYSEERR_EXTERNAL_URL:-http://${default_host}:${JELLYSEERR_PORT}}"
-  JELLYSEERR_EXTERNAL_URL="$(setup_prompt_default "JELLYSEERR_EXTERNAL_URL" "${jellyseerr_external_url_default}")"
-  SERVER_COUNTRIES="$(setup_prompt_default "SERVER_COUNTRIES" "${default_server_countries}")"
-
-  printf "\n"
-  printf "%b\n" "${C_BOLD}Required WireGuard Settings${C_RESET}"
-
-  WIREGUARD_ADDRESSES="$(setup_prompt_required "WIREGUARD_ADDRESSES" "${WIREGUARD_ADDRESSES:-}")"
-  WIREGUARD_PRIVATE_KEY="$(setup_prompt_secret_required "WIREGUARD_PRIVATE_KEY" "${WIREGUARD_PRIVATE_KEY:-}")"
-  WIREGUARD_ALLOWED_IPS="$(setup_prompt_default "WIREGUARD_ALLOWED_IPS" "${default_allowed_ips}")"
-  setup_ensure_generated_secrets 0
-}
-
-setup_confirm_continue() {
-  local answer
-  read -r -p "Continue with these settings? [Y/n]: " answer
-  if [[ -n "${answer}" && ! "${answer}" =~ ^[Yy]$ ]]; then
-    fail "Setup cancelled by user."
-  fi
-}
-
-setup_collect_and_write() {
-  setup_interactive_collect
-  setup_print_summary
-  setup_confirm_continue
-  setup_write_env_file
+  log_ok "Folder checks complete (${#STACK_DIRS[@]} targets)."
 }
 
 cmd_setup() {
   local non_interactive=0
   local force=0
-  local reuse
   local example_file="${REPO_ROOT}/.env.example"
 
   trap 'setup_on_error $? ${LINENO} "$BASH_COMMAND"' ERR
@@ -920,45 +632,13 @@ cmd_setup() {
   log_ok "Docker Compose checks passed (${COMPOSE_CMD_DISPLAY})."
 
   log_step "Environment configuration"
-  if [[ "${non_interactive}" -eq 1 ]]; then
-    setup_source_env_file "${ENV_FILE}"
-    setup_ensure_generated_secrets
-    validate_required_env
-    log_ok "Loaded and validated ${ENV_FILE}."
-  elif [[ -f "${ENV_FILE}" ]]; then
-    setup_source_env_file "${ENV_FILE}"
-
-    if [[ "${force}" -eq 0 ]]; then
-      read -r -p "${ENV_FILE} exists. Reuse and validate current values? [Y/n]: " reuse
-      if [[ -z "${reuse}" || "${reuse}" =~ ^[Yy]$ ]]; then
-        setup_ensure_generated_secrets
-        validate_required_env
-        log_ok "Using existing env file values."
-      else
-        setup_collect_and_write
-      fi
-    else
-      setup_collect_and_write
-    fi
-  else
-    setup_collect_and_write
-  fi
-
-  setup_ensure_generated_secrets
-  validate_required_env
-  log_ok "Required env values are present."
+  setup_configure_env "${non_interactive}" "${force}"
 
   log_step "Compose preflight"
-  setup_run_preflight
+  validate_compose
 
   log_step "Folder provisioning"
   setup_create_directories
-
-  log_step "Gluetun telemetry authentication"
-  setup_write_gluetun_auth_config
-
-  log_step "Glances API restrictions"
-  setup_write_glances_config
 
   log_step "Final summary"
   setup_print_final_summary
@@ -978,9 +658,8 @@ Usage: scripts/stack.sh doctor [--env-file PATH] [--fix-env]
 
 Checks:
   - docker and compose availability (`docker compose` or `docker-compose`)
-  - required env values and dashboard secret formats
+  - required settings, numeric IDs and ports
   - COMMON_PATH write access and service directory ownership
-  - Homarr memory headroom and Gluetun auth configuration
   - docker compose config validation
 
 Read-only unless --fix-env is given, which converts CRLF line endings and
@@ -993,130 +672,53 @@ USAGE
 }
 
 doctor_check_data_layout() {
-  local common_path_abs="$1"
-  local legacy_paths=(
-    "${common_path_abs}/Downloads"
-    "${common_path_abs}/Sonarr/tvshows"
-    "${common_path_abs}/Radarr/movies"
-  )
-  local data_paths=(
-    "${common_path_abs}/Data/downloads"
-    "${common_path_abs}/Data/tvshows"
-    "${common_path_abs}/Data/movies"
-  )
-  local path
-  local legacy_found=0
-  local data_found=0
-
-  for path in "${legacy_paths[@]}"; do
-    if [[ -d "${path}" ]]; then legacy_found=1; fi
-  done
-  for path in "${data_paths[@]}"; do
-    if [[ -d "${path}" ]]; then data_found=1; fi
-  done
-
-  if [[ "${legacy_found}" -eq 1 && "${data_found}" -eq 1 ]]; then
-    fail "Both legacy and Data media paths exist under ${common_path_abs}; resolve the layout before starting Compose."
+  local base dir path
+  base="$(resolve_path "${COMMON_PATH}")"
+  if [[ -e "${base}" ]]; then
+    [[ -d "${base}" && -w "${base}" ]] || fail "COMMON_PATH is not a writable directory: ${base}"
+  else
+    [[ -w "$(dirname "${base}")" ]] || fail "Cannot create COMMON_PATH: ${base}"
   fi
-  if [[ "${legacy_found}" -eq 1 ]]; then
-    fail "Legacy media layout detected; move Downloads to Data/downloads, Sonarr/tvshows to Data/tvshows, and Radarr/movies to Data/movies before starting the updated stack."
-  fi
-
-  for path in \
-    "${data_paths[@]}" \
-    "${common_path_abs}/Homarr/AppData" \
-    "${common_path_abs}/Glances" \
-    "${common_path_abs}/Gluetun/Auth"; do
+  check_media_layout "${base}"
+  for dir in "${STACK_DIRS[@]}"; do
+    path="${base}/${dir}"
     [[ -e "${path}" ]] || continue
     [[ -d "${path}" ]] || fail "Expected directory: ${path}"
-    [[ "$(stat -c '%u:%g' "${path}" 2>/dev/null)" == "${PUID}:${PGID}" ]] || warn "Unexpected ownership on ${path}; expected ${PUID}:${PGID}."
+    [[ "$(stat -c '%u:%g' "${path}" 2>/dev/null)" == "${PUID}:${PGID}" ]] ||
+      log_warn "Unexpected ownership on ${path}. Expected ${PUID}:${PGID}."
   done
-
-  doctor_check_gluetun_auth_config "${common_path_abs}"
-  doctor_check_glances_config "${common_path_abs}"
-}
-
-doctor_check_glances_config() {
-  local common_path_abs="$1"
-  local config_file="${common_path_abs}/Glances/glances.conf"
-
-  [[ -f "${config_file}" ]] || fail "Missing Glances config: ${config_file}; rerun scripts/stack.sh setup."
-  [[ "$(stat -c '%u:%g' "${config_file}" 2>/dev/null)" == "${PUID}:${PGID}" ]] || warn "Unexpected Glances config ownership; expected ${PUID}:${PGID}."
-  grep -Fqx '[outputs]' "${config_file}" || fail "Glances config is missing the [outputs] section."
-  grep -Fqx 'webui_allowed_hosts=glances,localhost,127.0.0.1' "${config_file}" || fail "Glances allowed hosts differ from the internal-only allowlist."
-}
-
-doctor_check_gluetun_auth_config() {
-  local common_path_abs="$1"
-  local auth_file="${common_path_abs}/Gluetun/Auth/config.toml"
-  local mode
-
-  [[ -f "${auth_file}" ]] || fail "Missing Gluetun auth config: ${auth_file}; rerun scripts/stack.sh setup."
-  [[ "$(stat -c '%u:%g' "${auth_file}" 2>/dev/null)" == "${PUID}:${PGID}" ]] || fail "Unexpected Gluetun auth config ownership; expected ${PUID}:${PGID}."
-  mode="$(stat -c '%a' "${auth_file}" 2>/dev/null || true)"
-  [[ "${mode}" == "600" ]] || fail "Gluetun auth config must have mode 600: ${auth_file}"
-  grep -Fq 'name = "homarr-read-only"' "${auth_file}" || fail "Gluetun auth config is missing the Homarr read-only role."
-  grep -Fq 'routes = ["GET /v1/vpn/status", "GET /v1/dns/status", "GET /v1/publicip/ip"]' "${auth_file}" || fail "Gluetun auth routes differ from the required read-only allowlist."
-  grep -Fqx "apikey = \"${GLUETUN_CONTROL_API_KEY}\"" "${auth_file}" || fail "Gluetun auth config does not match GLUETUN_CONTROL_API_KEY; rerun scripts/stack.sh setup."
-}
-
-# A warning, not a failure: with the stack already running, Homarr's own
-# memory is no longer counted as available.
-doctor_check_homarr_memory() {
-  local available_kib
-  local minimum_kib=$((500 * 1024))
-
-  [[ -r /proc/meminfo ]] || {
-    warn "Cannot read /proc/meminfo; verify that at least 500 MB is available for Homarr."
-    return
-  }
-
-  available_kib="$(awk '/^MemAvailable:/ {print $2; exit}' /proc/meminfo)"
-  [[ "${available_kib}" =~ ^[0-9]+$ ]] || {
-    warn "Cannot determine available memory; verify that at least 500 MB is available for Homarr."
-    return
-  }
-  (( available_kib >= minimum_kib )) ||
-    warn "Only $((available_kib / 1024)) MB memory available; Homarr needs about 500 MB when it starts."
 }
 
 doctor_check_render_gid() {
-  local device_gid
-  local named_gid=""
-  if [[ -e /dev/dri/renderD128 ]]; then
-    device_gid="$(stat -c '%g' /dev/dri/renderD128 2>/dev/null)" || return 0
-    [[ "${JELLYFIN_RENDER_GID}" == "${device_gid}" ]] ||
-      warn "JELLYFIN_RENDER_GID (${JELLYFIN_RENDER_GID}) differs from renderD128 (${device_gid}); update the env file and recreate Jellyfin."
-    if command -v getent >/dev/null 2>&1; then
-      named_gid="$(getent group render | awk -F: '{print $3}' || true)"
-    fi
-    if [[ -n "${named_gid}" && "${named_gid}" != "${device_gid}" ]]; then
-      warn "The render group GID (${named_gid}) differs from renderD128 (${device_gid}); use the device GID."
-    fi
+  local device_gid named_gid
+  [[ -e /dev/dri/renderD128 ]] || return 0
+  device_gid="$(stat -c '%g' /dev/dri/renderD128 2>/dev/null)" || return 0
+  named_gid="$(render_group_gid)"
+  if [[ -n "${named_gid}" && "${named_gid}" != "${device_gid}" ]]; then
+    log_warn "The render group GID (${named_gid}) differs from renderD128 (${device_gid}). Use the device GID."
   fi
-  return 0
+  [[ "${JELLYFIN_RENDER_GID}" == "${device_gid}" ]] ||
+    log_warn "JELLYFIN_RENDER_GID (${JELLYFIN_RENDER_GID}) differs from renderD128 (${device_gid}). Update the env file and recreate Jellyfin."
 }
 
 doctor_check_nas_devices() {
   if [[ ! -e /dev/net/tun ]]; then
-    warn "Missing /dev/net/tun; Gluetun cannot start until the NAS exposes the TUN device."
+    log_warn "Missing /dev/net/tun; Gluetun cannot start until the NAS exposes the TUN device."
   fi
 
   if [[ ! -d /dev/dri ]]; then
-    warn "Missing /dev/dri; Jellyfin Intel hardware acceleration will not be available."
+    log_warn "Missing /dev/dri; Jellyfin Intel hardware acceleration will not be available."
     return
   fi
 
   if [[ ! -e /dev/dri/renderD128 ]]; then
-    warn "Missing /dev/dri/renderD128; verify TerraMaster TOS exposes the Intel render device."
+    log_warn "Missing /dev/dri/renderD128; verify TerraMaster TOS exposes the Intel render device."
   fi
 }
 
-cmd_doctor() {
-  local fix_env=0
-  local common_path_abs
-  local parent_dir
-
+cmd_diagnostic() {
+  local command="$1" fix_env=0
+  shift
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --env-file)
@@ -1129,38 +731,29 @@ cmd_doctor() {
         shift
         ;;
       -h|--help)
-        doctor_usage
+        if [[ "${command}" == doctor ]]; then doctor_usage; else security_usage; fi
         return 0
         ;;
       *)
-        fail "Unknown argument: $1 (see scripts/stack.sh doctor --help)"
+        fail "Unknown argument: $1 (see scripts/stack.sh ${command} --help)"
         ;;
     esac
   done
 
   detect_compose_command
-
-  [[ -f "${ENV_FILE}" ]] || fail "Missing env file: ${ENV_FILE}"
   prepare_env_file "${ENV_FILE}" "${fix_env}"
   load_env_file "${ENV_FILE}"
+  apply_env_defaults
   validate_required_env
-  doctor_check_nas_devices
-  doctor_check_render_gid
-  doctor_check_homarr_memory
-
-  common_path_abs="$(resolve_path "${COMMON_PATH}")"
-  if [[ -e "${common_path_abs}" ]]; then
-    [[ -w "${common_path_abs}" ]] || fail "COMMON_PATH is not writable: ${common_path_abs}"
+  validate_compose
+  if [[ "${command}" == doctor ]]; then
+    doctor_check_nas_devices
+    doctor_check_render_gid
+    doctor_check_data_layout
+    log_ok "Doctor checks passed (${COMPOSE_CMD_DISPLAY}, ${WARNINGS} warnings)."
   else
-    parent_dir="$(dirname "${common_path_abs}")"
-    [[ -w "${parent_dir}" ]] || fail "Cannot create COMMON_PATH under: ${parent_dir}"
+    security_check_running_stack
   fi
-
-  doctor_check_data_layout "${common_path_abs}"
-
-  run_compose --env-file "${ENV_FILE}" config > /dev/null
-
-  log_ok "Doctor checks passed (${COMPOSE_CMD_DISPLAY}, ${WARNINGS} warnings)."
 }
 
 # ---------------------------------------------------------------------------
@@ -1173,13 +766,12 @@ security_usage() {
   cat <<'USAGE'
 Usage: scripts/stack.sh security-check [--env-file PATH] [--fix-env]
 
-Checks (the stack must be running):
+Checks (requires jq and a running stack):
   - docker compose config validation
   - nginx syntax and local route responses
   - prefix-stripped routes redirect within their prefix
   - only nginx and Seerr publish host ports
-  - Homarr/Glances isolation from the Docker socket
-  - authenticated, read-only Gluetun telemetry configuration
+  - Gluetun control server bound to loopback and rejecting unauthenticated status requests
   - Gluetun health
   - qBittorrent network namespace sharing with Gluetun
   - qBittorrent TCP/UDP binding to the Gluetun tunnel
@@ -1214,7 +806,7 @@ security_get_service_container() {
   local service="$1"
   local container_id
 
-  container_id="$(run_compose --env-file "${ENV_FILE}" ps -q "${service}")"
+  container_id="$(run_compose ps -q "${service}")" || fail "Could not inspect service: ${service}"
   [[ -n "${container_id}" ]] || fail "Service is not running: ${service}"
   printf '%s' "${container_id}"
 }
@@ -1233,103 +825,99 @@ security_assert_no_published_ports() {
 SECURITY_PUBLISHED_SERVICES=(nginx-proxy jellyseerr)
 
 security_assert_only_expected_published_ports() {
-  local service allowed container_id
+  local service allowed container_id services
+
+  services="$(run_compose config --services)" || fail "Could not list Compose services."
+  [[ -n "${services}" ]] || fail "Compose returned no services."
 
   while IFS= read -r service; do
     [[ -n "${service}" ]] || continue
     for allowed in "${SECURITY_PUBLISHED_SERVICES[@]}"; do
       [[ "${service}" == "${allowed}" ]] && continue 2
     done
-    container_id="$(run_compose --env-file "${ENV_FILE}" ps -q "${service}" < /dev/null)"
+    container_id="$(run_compose ps -q "${service}" < /dev/null)" || fail "Could not inspect service: ${service}"
     if [[ -z "${container_id}" ]]; then
       log_skip "${service} is not running; host port check skipped."
       continue
     fi
     security_assert_no_published_ports "${service}" "${container_id}"
-  done < <(run_compose --env-file "${ENV_FILE}" config --services)
+  done <<< "${services}"
 }
 
-security_assert_no_docker_socket_mount() {
-  local label="$1"
-  local container_id="$2"
-  local mounts
-
-  mounts="$("${DOCKER_BIN}" inspect --format '{{range .Mounts}}{{println .Source "|" .Destination "|" .RW}}{{end}}' "${container_id}")"
-  [[ "${mounts}" != *'/var/run/docker.sock'* ]] || fail "${label} mounts the Docker socket directly."
-  log_ok "${label} has no direct Docker socket mount."
-}
-
-security_assert_read_only_mount() {
-  local label="$1"
-  local container_id="$2"
-  local destination="$3"
-  local mount_state
-
-  mount_state="$("${DOCKER_BIN}" inspect --format "{{range .Mounts}}{{if eq .Destination \"${destination}\"}}{{println .RW}}{{end}}{{end}}" "${container_id}")"
-  [[ "${mount_state}" == "false" ]] || fail "${label} must mount ${destination} read-only."
-  log_ok "${label} mounts ${destination} read-only."
-}
-
-security_check_gluetun_control_policy() {
-  local gluetun_id="$1"
-
-  if "${DOCKER_BIN}" exec "${gluetun_id}" wget -qO- -T 10 http://127.0.0.1:8000/v1/vpn/status >/dev/null 2>&1; then
-    fail "Gluetun telemetry endpoint permits unauthenticated access."
-  fi
-
-  # shellcheck disable=SC2016  # Expanded by the shell inside the container.
-  "${DOCKER_BIN}" exec -e "SECURITY_CHECK_API_KEY=${GLUETUN_CONTROL_API_KEY}" "${gluetun_id}" sh -c \
-    'wget -qO- -T 10 --header "X-API-Key: ${SECURITY_CHECK_API_KEY}" http://127.0.0.1:8000/v1/vpn/status >/dev/null' || \
-    fail "Authenticated Gluetun VPN telemetry request failed."
-  log_ok "Gluetun telemetry requires the configured API key."
-}
-
-security_fetch_container_json() {
-  local container_id="$1"
-  "${DOCKER_BIN}" exec "${container_id}" sh -lc '
-    if command -v curl >/dev/null 2>&1; then
-      curl -fsS --connect-timeout 5 --max-time 15 https://am.i.mullvad.net/json
-    elif command -v wget >/dev/null 2>&1; then
-      wget -qO- -T 15 https://am.i.mullvad.net/json
+security_get_listeners() {
+  "${DOCKER_BIN}" exec "$1" sh -c '
+    if command -v netstat >/dev/null 2>&1; then
+      netstat -lntu
     else
-      exit 127
+      ss -lntu
     fi
   '
 }
 
-security_json_field() {
-  local json="$1"
-  local field="$2"
-  printf '%s\n' "${json}" | sed -n "s/.*\"${field}\":\"\\([^\"]*\\)\".*/\\1/p"
+# netstat prints the local endpoint in column 4. ss includes a state column,
+# moving it to column 5. Ignore the peer endpoint and all other columns.
+security_listener_endpoints() {
+  awk '
+    $1 == "tcp" || $1 == "tcp6" || $1 == "udp" || $1 == "udp6" {
+      local_addr = ($2 == "LISTEN" || $2 == "UNCONN") ? $5 : $4
+      print $1, local_addr
+    }
+  '
 }
 
-security_json_boolean_field() {
-  local json="$1"
-  local field="$2"
-  printf '%s\n' "${json}" | sed -n "s/.*\"${field}\":\\(true\\|false\\).*/\\1/p"
+security_control_listener_is_local() {
+  local protocol endpoint found=0
+  while read -r protocol endpoint; do
+    case "${protocol}" in
+      tcp|tcp6) ;;
+      *) continue ;;
+    esac
+    [[ "${endpoint}" == *:8000 ]] || continue
+    [[ "${endpoint}" == 127.0.0.1:8000 ]] || return 1
+    found=1
+  done < <(security_listener_endpoints)
+  (( found ))
 }
 
-security_json_number_field() {
-  local json="$1"
-  local field="$2"
-  printf '%s\n' "${json}" | sed -n "s/.*\"${field}\":\\([0-9][0-9]*\\).*/\\1/p"
+security_check_gluetun_control_policy() {
+  local gluetun_id="$1" listeners response status
+  listeners="$(security_get_listeners "${gluetun_id}")" || fail "Cannot inspect Gluetun listeners with netstat or ss."
+  security_control_listener_is_local <<< "${listeners}" ||
+    fail "Gluetun must listen on 127.0.0.1:8000 only."
+
+  # wget also fails on timeouts. Require the actual HTTP denial, including
+  # BusyBox versions that prefix the status line with an error message.
+  if response="$("${DOCKER_BIN}" exec "${gluetun_id}" wget -S -O /dev/null -T 10 \
+      http://127.0.0.1:8000/v1/vpn/status 2>&1)"; then
+    fail "Gluetun permits unauthenticated VPN status requests."
+  fi
+  status="$(awk '
+    $1 == "HTTP/1.1" || $1 == "HTTP/1.0" {print $2; exit}
+    $1 == "wget:" && $5 == "HTTP/1.1" {print $6; exit}
+  ' <<< "${response}")"
+  [[ "${status}" == 401 || "${status}" == 403 ]] ||
+    fail "Expected HTTP 401 or 403 from the Gluetun control server, received ${status:-no HTTP status}."
+  log_ok "Gluetun listens only on 127.0.0.1:8000 and denies unauthenticated status requests."
+}
+
+security_fetch_json() {
+  local container_id="$1" url="$2" timeout="$3"
+  # shellcheck disable=SC2016  # Positional parameters belong to the container shell.
+  "${DOCKER_BIN}" exec "${container_id}" sh -c '
+    if command -v curl >/dev/null 2>&1; then
+      curl -fsS --connect-timeout 5 --max-time "$2" "$1"
+    else
+      wget -qO- -T "$2" "$1"
+    fi
+  ' sh "${url}" "${timeout}"
+}
+
+security_fetch_container_json() {
+  security_fetch_json "$1" https://am.i.mullvad.net/json 15
 }
 
 security_fetch_qbittorrent_api_json() {
-  local container_id="$1"
-  local api_path="$2"
-
-  # shellcheck disable=SC2016  # Expanded by the shell inside the container.
-  "${DOCKER_BIN}" exec "${container_id}" sh -c '
-    url="$1"
-    if command -v curl >/dev/null 2>&1; then
-      curl -fsS --connect-timeout 5 --max-time 10 "${url}"
-    elif command -v wget >/dev/null 2>&1; then
-      wget -qO- -T 5 "${url}"
-    else
-      exit 127
-    fi
-  ' sh "http://127.0.0.1:8080/api/v2/${api_path}"
+  security_fetch_json "$1" "http://127.0.0.1:8080/api/v2/$2" 10
 }
 
 security_qbittorrent_recovery_hint() {
@@ -1342,79 +930,77 @@ Keep DHT and PeX enabled, apply the settings, then run:
 EOF
 }
 
+security_tunnel_ipv4() {
+  local address
+  address="$("${DOCKER_BIN}" exec "$1" ip -4 -o address show dev tun0 |
+    awk '$3 == "inet" {print $4; exit}')" || fail "Cannot inspect Gluetun tun0."
+  [[ -n "${address}" ]] || fail "Gluetun has no IPv4 address on tun0."
+  printf '%s' "${address%%/*}"
+}
+
+security_qbittorrent_port() {
+  local port
+  # shellcheck disable=SC2016  # The container's awk reads the settings file.
+  port="$("${DOCKER_BIN}" exec "$1" awk -F= '
+    $1 == "Session\\Port" {session_port = $2}
+    $1 == "Connection\\PortRangeMin" {fallback_port = $2}
+    END {
+      if (session_port != "") print session_port
+      else print fallback_port
+    }
+  ' /config/qBittorrent/qBittorrent.conf)" || fail "Cannot read qBittorrent configuration."
+  is_decimal "${port}" || fail "Cannot determine qBittorrent's listening port."
+  printf '%s' "${port}"
+}
+
+security_tunnel_has_both_listeners() {
+  local address="$1" port="$2" protocol endpoint tcp=0 udp=0
+  while read -r protocol endpoint; do
+    [[ "${endpoint}" == *:"${port}" ]] || continue
+    # A second listener on the LAN or a wildcard address fails the check,
+    # even when both tunnel sockets exist.
+    # ss may include the interface name when the socket is bound to tun0.
+    [[ "${endpoint}" == "${address}:${port}" || "${endpoint}" == "${address}%tun0:${port}" ]] || return 1
+    case "${protocol}" in
+      tcp) tcp=1 ;;
+      udp) udp=1 ;;
+    esac
+  done < <(security_listener_endpoints)
+  (( tcp && udp ))
+}
+
 security_check_qbittorrent_tunnel_binding() {
-  local gluetun_id="$1"
-  local qbittorrent_id="$2"
-  local listen_port
-  local listeners
-  local tunnel_endpoint
-  local tunnel_ipv4
-
-  tunnel_ipv4="$(
-    "${DOCKER_BIN}" exec "${gluetun_id}" ip -4 -o address show dev tun0 2>/dev/null |
-      awk '$3 == "inet" {sub(/\/.*/, "", $4); print $4; exit}'
-  )"
-  [[ -n "${tunnel_ipv4}" ]] || fail "Gluetun has no IPv4 address on tun0."
-
-  listen_port="$(
-    # shellcheck disable=SC2016  # Evaluated by awk inside the container.
-    "${DOCKER_BIN}" exec "${qbittorrent_id}" awk -F= '
-      $1 == "Session\\Port" {session_port = $2}
-      $1 == "Connection\\PortRangeMin" {fallback_port = $2}
-      END {
-        if (session_port != "") print session_port
-        else print fallback_port
-      }
-    ' /config/qBittorrent/qBittorrent.conf 2>/dev/null
-  )"
-  [[ "${listen_port}" =~ ^[0-9]+$ ]] || fail "Cannot determine qBittorrent's listening port."
-
-  listeners="$("${DOCKER_BIN}" exec "${qbittorrent_id}" sh -c '
-    if command -v netstat >/dev/null 2>&1; then
-      netstat -lntu
-    elif command -v ss >/dev/null 2>&1; then
-      ss -lntu
-    else
-      exit 127
-    fi
-  ')" || fail "qBittorrent has no netstat or ss command for listener verification."
-  tunnel_endpoint="${tunnel_ipv4}:${listen_port}"
-
-  if ! awk -v endpoint="${tunnel_endpoint}" '
-    $1 ~ /^tcp/ && index($0, endpoint) {tcp_bound = 1}
-    $1 ~ /^udp/ && index($0, endpoint) {udp_bound = 1}
-    END {exit !(tcp_bound && udp_bound)}
-  ' <<< "${listeners}"; then
+  local gluetun_id="$1" qbittorrent_id="$2" listen_port listeners tunnel_ipv4
+  tunnel_ipv4="$(security_tunnel_ipv4 "${gluetun_id}")"
+  listen_port="$(security_qbittorrent_port "${qbittorrent_id}")"
+  listeners="$(security_get_listeners "${qbittorrent_id}")" || fail "Cannot inspect qBittorrent listeners with netstat or ss."
+  if ! security_tunnel_has_both_listeners "${tunnel_ipv4}" "${listen_port}" <<< "${listeners}"; then
     security_qbittorrent_recovery_hint
-    fail "qBittorrent is not listening on tun0 at ${tunnel_endpoint} for both TCP and UDP."
+    fail "qBittorrent must listen exclusively on tun0 at ${tunnel_ipv4}:${listen_port} for both TCP and UDP."
   fi
-
-  log_ok "qBittorrent listens on tun0 at ${tunnel_endpoint} over TCP and UDP."
+  log_ok "qBittorrent listens on tun0 at ${tunnel_ipv4}:${listen_port} over TCP and UDP."
 }
 
 security_check_qbittorrent_dht() {
   local qbittorrent_id="$1"
-  local dht_enabled
   local dht_nodes
   local preferences_json
   local transfer_json
   local attempt
 
   if ! preferences_json="$(security_fetch_qbittorrent_api_json "${qbittorrent_id}" "app/preferences" 2>/dev/null)"; then
-    warn "Cannot query the local qBittorrent API; skipped DHT verification after the tunnel listener passed."
+    log_warn "Cannot query the local qBittorrent API; skipped DHT verification after the tunnel listener passed."
     return
   fi
 
-  dht_enabled="$(security_json_boolean_field "${preferences_json}" "dht")"
-  if [[ "${dht_enabled}" != "true" ]]; then
+  if ! jq -es 'length == 1 and .[0].dht == true' <<< "${preferences_json}" >/dev/null; then
     security_qbittorrent_recovery_hint
     fail "qBittorrent DHT is disabled or its state could not be determined."
   fi
 
   for attempt in {0..12}; do
-    transfer_json="$(security_fetch_qbittorrent_api_json "${qbittorrent_id}" "transfer/info" 2>/dev/null || true)"
-    dht_nodes="$(security_json_number_field "${transfer_json}" "dht_nodes")"
-    if [[ "${dht_nodes}" =~ ^[0-9]+$ ]] && (( dht_nodes > 0 )); then
+    if transfer_json="$(security_fetch_qbittorrent_api_json "${qbittorrent_id}" "transfer/info" 2>/dev/null)" &&
+       dht_nodes="$(jq -er -s 'select(length == 1) | .[0].dht_nodes | numbers | select(. > 0 and . == floor)' <<< "${transfer_json}")"; then
       log_ok "qBittorrent DHT has ${dht_nodes} connected nodes."
       return
     fi
@@ -1424,7 +1010,7 @@ security_check_qbittorrent_dht() {
   done
 
   security_qbittorrent_recovery_hint
-  fail "qBittorrent DHT remained at zero connected nodes for 60 seconds."
+  fail "Could not verify a positive qBittorrent DHT node count within 60 seconds."
 }
 
 security_expect_mullvad_status() {
@@ -1435,14 +1021,17 @@ security_expect_mullvad_status() {
   local ip
 
   json="$(security_fetch_container_json "${container_id}")" || fail "Failed to fetch Mullvad status from ${label}"
-  ip="$(security_json_field "${json}" "ip")"
+  # Compare JSON booleans directly so missing values and strings fail even
+  # when checking a service that should exit outside the VPN.
+  ip="$(jq -ers --argjson expected "${expected}" '
+    select(length == 1) | .[0] | select(.mullvad_exit_ip == $expected) |
+    (.ip | strings | select(length > 0)) // "unknown IP"
+  ' <<< "${json}")" || fail "${label} returned invalid or unexpected Mullvad status (expected mullvad_exit_ip=${expected})."
 
-  if [[ "${expected}" == "true" ]]; then
-    [[ "${json}" == *'"mullvad_exit_ip":true'* ]] || fail "${label} is not exiting via Mullvad. Response: ${json}"
-    log_ok "${label} exits via Mullvad (${ip:-unknown IP})."
+  if [[ "${expected}" == true ]]; then
+    log_ok "${label} exits via Mullvad (${ip})."
   else
-    [[ "${json}" == *'"mullvad_exit_ip":false'* ]] || fail "${label} unexpectedly exits via Mullvad. Response: ${json}"
-    log_ok "${label} exits directly (${ip:-unknown IP})."
+    log_ok "${label} exits directly (${ip})."
   fi
 }
 
@@ -1460,9 +1049,13 @@ import sys
 import urllib.error
 import urllib.request
 
-url = sys.argv[1]
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+opener = urllib.request.build_opener(NoRedirect)
 try:
-    with urllib.request.urlopen(url, timeout=10) as response:
+    with opener.open(sys.argv[1], timeout=10) as response:
         print(response.status)
 except urllib.error.HTTPError as exc:
     print(exc.code)
@@ -1473,19 +1066,18 @@ PY
   fail "curl or python3 is required to probe nginx routes."
 }
 
-security_expect_route_ok() {
-  local path="$1"
-  local status
-
-  status="$(security_http_status "http://${SECURITY_ROUTE_CHECK_HOST}:${NGINX_PORT:-8090}${path}")" || fail "Route ${path} transport probe failed."
-  case "${status}" in
-    200|204|301|302|307|308)
+security_expect_route_status() {
+  local path="$1" status allowed
+  status="$(security_http_status "http://${SECURITY_ROUTE_CHECK_HOST}:${NGINX_PORT:-8090}${path}")" ||
+    fail "Route ${path} transport probe failed."
+  shift
+  for allowed in "$@"; do
+    if [[ "${status}" == "${allowed}" ]]; then
       log_ok "Route ${path} responds locally with ${status}."
-      ;;
-    *)
-      fail "Route ${path} returned unexpected status ${status}."
-      ;;
-  esac
+      return
+    fi
+  done
+  fail "Route ${path} returned ${status}. Expected one of $*."
 }
 
 security_expect_redirect_within() {
@@ -1495,7 +1087,7 @@ security_expect_redirect_within() {
   local location_path
 
   if ! command -v curl >/dev/null 2>&1; then
-    warn "curl is unavailable; skipped the redirect prefix check for ${path}."
+    log_warn "curl is unavailable; skipped the redirect prefix check for ${path}."
     return
   fi
 
@@ -1507,54 +1099,23 @@ security_expect_redirect_within() {
   log_ok "Route ${path} redirects within ${prefix}."
 }
 
-cmd_security_check() {
-  local fix_env=0
-  local gluetun_id qbittorrent_id sonarr_id nginx_id homarr_id glances_id
-  local gluetun_health qbittorrent_mode
+security_check_routes() {
   local route
-
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      --env-file)
-        require_arg_value "$1" "$#"
-        ENV_FILE="$(resolve_cli_path "$2")"
-        shift 2
-        ;;
-      --fix-env)
-        fix_env=1
-        shift
-        ;;
-      -h|--help)
-        security_usage
-        return 0
-        ;;
-      *)
-        fail "Unknown argument: $1 (see scripts/stack.sh security-check --help)"
-        ;;
-    esac
-  done
-
-  [[ -f "${ENV_FILE}" ]] || fail "Missing env file: ${ENV_FILE}"
-  prepare_env_file "${ENV_FILE}" "${fix_env}"
-  load_env_file "${ENV_FILE}"
-
-  apply_env_defaults
   security_set_route_check_host
-  validate_hex_secret "HOMARR_SECRET_ENCRYPTION_KEY"
-  validate_hex_secret "GLUETUN_CONTROL_API_KEY"
+  security_expect_route_status /health 200
+  for route in / /homepage /homepage/; do
+    security_expect_route_status "${route}" 404
+  done
+  for route in jellyfin qbittorrent sonarr radarr prowlarr bazarr; do
+    security_expect_route_status "/${route}" 302
+    security_expect_route_status "/${route}/" 200 204 301 302 307 308
+  done
+  security_expect_redirect_within /jellyfin/ /jellyfin/
+  security_expect_redirect_within /qbittorrent/ /qbittorrent/
+}
 
-  detect_compose_command
-  resolve_docker_bin || fail "Docker is not available. Set DOCKER_BIN or install docker."
-
-  run_compose --env-file "${ENV_FILE}" config > /dev/null
-  log_ok "Compose config validates (${COMPOSE_CMD_DISPLAY})."
-
-  gluetun_id="$(security_get_service_container "gluetun")"
-  qbittorrent_id="$(security_get_service_container "qbittorrent")"
-  sonarr_id="$(security_get_service_container "sonarr")"
-  nginx_id="$(security_get_service_container "nginx-proxy")"
-  homarr_id="$(security_get_service_container "homarr")"
-  glances_id="$(security_get_service_container "glances")"
+security_check_vpn_containers() {
+  local gluetun_id="$1" qbittorrent_id="$2" gluetun_health qbittorrent_mode
 
   gluetun_health="$("${DOCKER_BIN}" inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "${gluetun_id}")"
   [[ "${gluetun_health}" == "healthy" ]] || fail "Gluetun is not healthy: ${gluetun_health}"
@@ -1564,13 +1125,21 @@ cmd_security_check() {
   [[ "${qbittorrent_mode}" == "container:${gluetun_id}" ]] || fail "qBittorrent is not sharing Gluetun's network namespace: ${qbittorrent_mode}"
   log_ok "qBittorrent shares Gluetun's network namespace."
 
-  security_assert_only_expected_published_ports
-  security_assert_no_docker_socket_mount "Homarr" "${homarr_id}"
-  security_assert_no_docker_socket_mount "Glances" "${glances_id}"
-  security_assert_read_only_mount "Gluetun" "${gluetun_id}" "/gluetun/auth/config.toml"
-  security_assert_read_only_mount "Glances" "${glances_id}" "/etc/glances.conf"
   security_check_gluetun_control_policy "${gluetun_id}"
+}
 
+security_check_running_stack() {
+  local gluetun_id qbittorrent_id sonarr_id nginx_id
+  command -v jq >/dev/null 2>&1 || fail "Install jq to check Mullvad and qBittorrent JSON responses."
+  resolve_docker_bin || fail "Docker is not available. Set DOCKER_BIN or install docker."
+
+  gluetun_id="$(security_get_service_container gluetun)"
+  qbittorrent_id="$(security_get_service_container qbittorrent)"
+  sonarr_id="$(security_get_service_container sonarr)"
+  nginx_id="$(security_get_service_container nginx-proxy)"
+
+  security_assert_only_expected_published_ports
+  security_check_vpn_containers "${gluetun_id}" "${qbittorrent_id}"
   "${DOCKER_BIN}" exec "${nginx_id}" nginx -t > /dev/null
   log_ok "nginx syntax validation passed."
 
@@ -1580,14 +1149,7 @@ cmd_security_check() {
   security_check_qbittorrent_tunnel_binding "${gluetun_id}" "${qbittorrent_id}"
   security_check_qbittorrent_dht "${qbittorrent_id}"
 
-  security_expect_route_ok "/health"
-  security_expect_route_ok "/"
-  for route in jellyfin qbittorrent sonarr radarr prowlarr bazarr homepage; do
-    security_expect_route_ok "/${route}"
-    security_expect_route_ok "/${route}/"
-  done
-  security_expect_redirect_within "/jellyfin/" "/jellyfin/"
-
+  security_check_routes
   log_info "Security checks passed."
 }
 
@@ -1595,19 +1157,6 @@ cmd_security_check() {
 # backup: config-only archives
 # ---------------------------------------------------------------------------
 
-BACKUP_CONFIG_PATHS=(
-  "Jellyfin/Config"
-  "Jellyseerr/Config"
-  "Sonarr/Config"
-  "Radarr/Config"
-  "Prowlarr/Config"
-  "Bazarr/Config"
-  "Qbittorrent/Config"
-  "Homarr/AppData"
-  "Glances/glances.conf"
-  # Keep existing Homepage data recoverable even though its templates are gone.
-  "Homepage/Config"
-)
 BACKUP_TEMP_ARCHIVE=""
 
 backup_usage() {
@@ -1615,10 +1164,9 @@ backup_usage() {
 Usage: scripts/stack.sh backup [--env-file PATH] [--output-dir PATH] [--keep N]
 
 Creates a timestamped tar.gz archive containing only service configuration
-folders from COMMON_PATH. Media libraries and downloads are intentionally
-excluded. Stop application writers before taking this raw filesystem backup;
-use application-supported exports for online backups. Secrets from .env and the
-Gluetun control-server auth file are never included.
+folders from COMMON_PATH. Media, downloads, Seerr rotating logs, and .env are
+excluded. Stop application writers before taking this raw filesystem backup.
+Use application-supported exports for online backups.
 
 Options:
   --output-dir PATH   Archive folder (default: COMMON_PATH/Backups).
@@ -1633,21 +1181,22 @@ backup_cleanup() {
   fi
 }
 
-# Archive names start with a sortable timestamp, so name order is age order.
+# Always keep the archive we just published. Two backups in the same second
+# have random suffixes, so filename order alone could delete the new one.
 backup_prune() {
-  local output_dir_abs="$1"
-  local keep="$2"
-  local archives=()
-  local archive
-  local index=0
+  local output_dir="$1" keep="$2" published="$3" archive
+  local archives=("${published}")
 
-  while IFS= read -r archive; do
-    [[ -n "${archive}" ]] && archives+=("${archive}")
-  done < <(find "${output_dir_abs}" -maxdepth 1 -type f -name 'media-stack-configs-*.tar.gz' -print | LC_ALL=C sort -r)
+  # Use a NUL delimiter so a newline in a path cannot split it into two paths.
+  while IFS= read -r -d '' archive; do
+    [[ "${archive}" -ef "${published}" ]] || archives+=("${archive}")
+  done < <(find "${output_dir}" -maxdepth 1 -type f -name 'media-stack-configs-*.tar.gz' -print0 | LC_ALL=C sort -zr)
 
-  for archive in "${archives[@]}"; do
-    index=$((index + 1))
-    (( index > keep )) || continue
+  # A count with more digits than the array length always keeps every backup.
+  # Skip arithmetic with this value to avoid overflow.
+  local count="${#archives[@]}"
+  (( ${#keep} <= ${#count} )) || return 0
+  for archive in "${archives[@]:keep}"; do
     rm -f -- "${archive}" || fail "Failed to prune old backup: ${archive}"
     log_info "Pruned old backup: ${archive}"
   done
@@ -1656,8 +1205,6 @@ backup_prune() {
 cmd_backup() {
   local output_dir=""
   local keep=""
-  local common_path_abs output_dir_abs path timestamp archive_name archive_path
-  local existing_paths=()
 
   umask 077
 
@@ -1676,7 +1223,9 @@ cmd_backup() {
       --keep)
         require_arg_value "$1" "$#"
         keep="$2"
-        [[ "${keep}" =~ ^[1-9][0-9]*$ ]] || fail "--keep must be a positive whole number: ${keep}"
+        if ! is_decimal "${keep}" || [[ "${keep}" == 0* ]]; then
+          fail "--keep must be a positive whole number: ${keep}"
+        fi
         shift 2
         ;;
       -h|--help)
@@ -1689,31 +1238,32 @@ cmd_backup() {
     esac
   done
 
-  load_env_file_strict "${ENV_FILE}"
-  [[ -n "${COMMON_PATH:-}" ]] || fail "COMMON_PATH is missing in ${ENV_FILE}"
+  load_archive_env
+  output_dir="${output_dir:-${COMMON_PATH}/Backups}"
+  backup_create_archive "${output_dir}" "${keep}"
+}
 
-  common_path_abs="$(resolve_path "${COMMON_PATH}")"
-  [[ -d "${common_path_abs}" ]] || fail "COMMON_PATH does not exist: ${common_path_abs}"
-
-  output_dir_abs="${output_dir:-${common_path_abs}/Backups}"
+backup_create_archive() {
+  local output_dir_abs="$1" keep="$2" path timestamp archive_name archive_path
+  local existing_paths=()
   mkdir -p "${output_dir_abs}"
   chmod 0700 "${output_dir_abs}" || fail "Failed to restrict backup directory permissions: ${output_dir_abs}"
 
-  warn "Raw configuration archives require stopped application writers; a successful tar does not prove database consistency."
-  if [[ -d "${common_path_abs}/Homarr/AppData" ]]; then
-    warn "Export a Homarr backup ZIP too, and stop Homarr before copying AppData."
-    warn "Keep HOMARR_SECRET_ENCRYPTION_KEY in a separate protected escrow; it is not included here."
-  fi
+  log_warn "Raw configuration archives require stopped application writers; a successful tar does not prove database consistency."
 
-  for path in "${BACKUP_CONFIG_PATHS[@]}"; do
-    if [[ -e "${common_path_abs}/${path}" ]]; then
+  for path in "${CONFIG_DIRS[@]}"; do
+    if [[ -L "${COMMON_PATH}/${path%/*}" || -L "${COMMON_PATH}/${path}" ]]; then
+      fail "Backup source contains a symbolic link: ${path}"
+    elif [[ -d "${COMMON_PATH}/${path}" ]]; then
       existing_paths+=("${path}")
+    elif [[ -e "${COMMON_PATH}/${path}" ]]; then
+      fail "Expected a configuration directory: ${COMMON_PATH}/${path}"
     else
-      warn "Skipping missing config path: ${common_path_abs}/${path}"
+      log_warn "Skipping missing config path: ${COMMON_PATH}/${path}"
     fi
   done
 
-  [[ "${#existing_paths[@]}" -gt 0 ]] || fail "No config folders found under ${common_path_abs}."
+  [[ "${#existing_paths[@]}" -gt 0 ]] || fail "No config folders found under ${COMMON_PATH}."
 
   timestamp="$(date +%Y%m%d-%H%M%S)"
   trap backup_cleanup EXIT
@@ -1723,11 +1273,12 @@ cmd_backup() {
   archive_name="${BACKUP_TEMP_ARCHIVE##*/}"
   archive_path="${output_dir_abs}/${archive_name#.}.tar.gz"
 
-  (
-    cd "${common_path_abs}"
-    tar -czf "${BACKUP_TEMP_ARCHIVE}" "${existing_paths[@]}"
-  ) || fail "Backup creation failed; no archive was published."
+  # Seerr's rotating logs contain symlinks, which restore deliberately rejects.
+  tar -czf "${BACKUP_TEMP_ARCHIVE}" -C "${COMMON_PATH}" --exclude=Jellyseerr/Config/logs "${existing_paths[@]}" ||
+    fail "Backup creation failed. No archive was published."
 
+  # Never prune a usable backup in favor of one restore would reject.
+  archive_check_member_types "${BACKUP_TEMP_ARCHIVE}"
   chmod 0600 "${BACKUP_TEMP_ARCHIVE}" || fail "Failed to restrict archive permissions."
   # The mktemp suffix keeps same-second backups distinct. Publish on the same
   # filesystem without overwriting another archive or requiring hardlink support.
@@ -1735,9 +1286,8 @@ cmd_backup() {
   [[ ! -e "${BACKUP_TEMP_ARCHIVE}" ]] || fail "Refusing to overwrite existing backup: ${archive_path}"
 
   log_ok "Config backup written: ${archive_path}"
-
   if [[ -n "${keep}" ]]; then
-    backup_prune "${output_dir_abs}" "${keep}"
+    backup_prune "${output_dir_abs}" "${keep}" "${archive_path}"
   fi
 }
 
@@ -1745,14 +1295,14 @@ cmd_backup() {
 # restore: allowlisted config restore with rollback
 # ---------------------------------------------------------------------------
 
-RESTORE_TARGETS=(
-  "Jellyfin/Config" "Jellyseerr/Config" "Sonarr/Config" "Radarr/Config"
-  "Prowlarr/Config" "Bazarr/Config" "Qbittorrent/Config" "Homarr/AppData"
-  "Glances/glances.conf" "Homepage/Config"
-)
+# Older backups also contain dashboard data. Only restore may access these.
+LEGACY_GLANCES_FILE="Glances/glances.conf"
+RESTORE_TARGETS=("${CONFIG_DIRS[@]}" "Homarr/AppData" "${LEGACY_GLANCES_FILE}" "Homepage/Config")
 # Rollback state lives in globals because the EXIT trap reads it after
 # cmd_restore has returned or exited.
 RESTORE_COMMON_PATH=""
+RESTORE_SELECTED=()
+RESTORE_ENTRY_COUNT=0
 RESTORE_STAGE_DIR=""
 RESTORE_ATTEMPTED=()
 RESTORE_CREATED_PARENTS=()
@@ -1766,23 +1316,18 @@ Validates and restores an archive created by scripts/stack.sh backup into
 COMMON_PATH. Existing non-empty configuration directories are refused unless
 --force is supplied. Archived targets are replaced, not merged; destination-only
 files in those targets are removed. Stop writers and back up before restoring.
-This never restores .env, Gluetun control credentials,
-media libraries, or downloads.
+This never restores .env, media libraries, or downloads.
 USAGE
 }
 
 restore_path_matches_target() {
   local member="${1%/}" target="$2"
-  [[ "${member}" == "${target}" ]] ||
-    { [[ "${target}" != "Glances/glances.conf" && "${member}" == "${target}/"* ]]; }
-}
-
-restore_path_is_allowed() {
-  local target
-  for target in "${RESTORE_TARGETS[@]}"; do
-    if restore_path_matches_target "$1" "${target}"; then return 0; fi
-  done
-  return 1
+  # A legacy archive can include a single Glances file. It has no descendants.
+  if [[ "${target}" == "${LEGACY_GLANCES_FILE}" ]]; then
+    [[ "$1" == "${target}" ]]
+  else
+    [[ "${member}" == "${target}" || "${member}" == "${target}/"* ]]
+  fi
 }
 
 restore_cleanup() {
@@ -1812,9 +1357,7 @@ restore_cleanup() {
 
 cmd_restore() {
   local archive="" force=0 dry_run=0
-  local common_device archive_listing archive_types entry path parent target destination
-  local archive_entries=()
-  local selected_paths=()
+  local path common_device
 
   umask 077
 
@@ -1849,81 +1392,106 @@ cmd_restore() {
   done
 
   [[ -n "${archive}" ]] || fail "--archive is required."
-  [[ -f "${ENV_FILE}" ]] || fail "Missing env file: ${ENV_FILE}"
   [[ -f "${archive}" ]] || fail "Missing backup archive: ${archive}"
-
-  load_env_file_strict "${ENV_FILE}"
-
-  [[ -n "${COMMON_PATH:-}" ]] || fail "COMMON_PATH is missing in ${ENV_FILE}"
-  [[ "${PUID:-}" =~ ^[0-9]+$ ]] || fail "PUID must be numeric in ${ENV_FILE}"
-  [[ "${PGID:-}" =~ ^[0-9]+$ ]] || fail "PGID must be numeric in ${ENV_FILE}"
-
-  RESTORE_COMMON_PATH="$(resolve_path "${COMMON_PATH}")"
-  [[ -d "${RESTORE_COMMON_PATH}" ]] || fail "COMMON_PATH does not exist: ${RESTORE_COMMON_PATH}"
-  RESTORE_COMMON_PATH="$(cd -- "${RESTORE_COMMON_PATH}" && pwd -P)"
+  load_archive_env
+  validate_integer PUID
+  validate_integer PGID
+  RESTORE_COMMON_PATH="$(cd -- "${COMMON_PATH}" && pwd -P)"
   common_device="$(stat -c '%d' "${RESTORE_COMMON_PATH}")"
 
+  restore_inspect_archive "${archive}"
+  for path in "${RESTORE_SELECTED[@]}"; do
+    restore_check_destination "${path}" "${common_device}" "${force}"
+  done
+  if (( dry_run )); then
+    printf 'Validated %s entries for restore into %s\n' "${RESTORE_ENTRY_COUNT}" "${RESTORE_COMMON_PATH}"
+    return
+  fi
+
+  restore_stage_archive "${archive}"
+  for path in "${RESTORE_SELECTED[@]}"; do
+    restore_replace_target "${path}"
+  done
+  RESTORE_COMMITTED=1
+  log_ok "Configuration restore completed: ${archive}"
+}
+
+# The first character of tar's verbose listing identifies the entry type.
+# Stream the listing so large libraries don't need a second copy in memory.
+archive_check_member_types() {
+  local archive="$1"
+  if ! LC_ALL=C tar -tvzf "${archive}" | awk '
+    substr($0, 1, 1) == "-" { next }
+    substr($0, 1, 1) == "d" { next }
+    { exit 1 }
+  '; then
+    fail "Cannot validate archive. Only regular files and directories are allowed. Check for broken archives, links or special files."
+  fi
+}
+
+restore_inspect_archive() {
+  local archive="$1" archive_listing entry path
+  local -A selected=()
+  RESTORE_ENTRY_COUNT=0
+  RESTORE_SELECTED=()
   archive_listing="$(tar -tzf "${archive}")" || fail "Failed to list backup archive; it may be truncated or corrupt."
-  archive_types="$(LC_ALL=C tar -tvzf "${archive}")" || fail "Failed to inspect backup archive member types."
-  while IFS= read -r entry; do
-    [[ -n "${entry}" ]] || continue
-    case "${entry:0:1}" in
-      -|d) ;;
-      l) fail "Archive contains symbolic links; restore aborted." ;;
-      *) fail "Archive contains unsupported member types; only regular files and directories are allowed." ;;
-    esac
-  done <<< "${archive_types}"
+  archive_check_member_types "${archive}"
 
   while IFS= read -r entry; do
     [[ -n "${entry}" ]] || continue
     [[ "${entry}" != /* ]] || fail "Archive contains an absolute path: ${entry}"
-    [[ ! "/${entry}/" =~ /\.\.?/ ]] || fail "Archive contains path traversal: ${entry}"
-    restore_path_is_allowed "${entry}" || fail "Archive contains a path outside the configuration allowlist: ${entry}"
-    archive_entries+=("${entry}")
-  done <<< "${archive_listing}"
-
-  [[ "${#archive_entries[@]}" -gt 0 ]] || fail "Archive is empty."
-
-  for path in "${RESTORE_TARGETS[@]}"; do
-    for entry in "${archive_entries[@]}"; do
+    case "/${entry}/" in
+      */./*|*/../*) fail "Archive contains path traversal: ${entry}" ;;
+    esac
+    for path in "${RESTORE_TARGETS[@]}"; do
       if restore_path_matches_target "${entry}" "${path}"; then
-        selected_paths+=("${path}")
-        break
+        selected["${path}"]=1
+        RESTORE_ENTRY_COUNT=$((RESTORE_ENTRY_COUNT + 1))
+        continue 2
       fi
     done
-  done
+    fail "Archive contains a path outside the configuration allowlist: ${entry}"
+  done <<< "${archive_listing}"
+  (( RESTORE_ENTRY_COUNT > 0 )) || fail "Archive is empty."
 
-  for path in "${selected_paths[@]}"; do
-    parent="${RESTORE_COMMON_PATH}/${path%/*}"
-    target="${RESTORE_COMMON_PATH}/${path}"
-    [[ ! -L "${parent}" && ! -L "${target}" ]] || fail "Restore destination contains a symbolic link: ${path}"
-    [[ ! -e "${parent}" || -d "${parent}" ]] || fail "Restore parent is not a directory: ${parent}"
-    # Renames must stay on one filesystem; mv could otherwise copy and remove
-    # files before failing on a separately mounted configuration directory.
-    for destination in "${parent}" "${target}"; do
-      if [[ -e "${destination}" ]]; then
-        [[ "$(stat -c '%d' "${destination}")" == "${common_device}" ]] ||
-          fail "Restore target is on another filesystem; use a native application restore: ${destination}"
-      fi
-    done
-    if [[ -e "${target}" ]]; then
-      if [[ "${path}" == "Glances/glances.conf" ]]; then
-        [[ -f "${target}" ]] || fail "Restore target must be a regular file: ${target}"
-      else
-        [[ -d "${target}" ]] || fail "Restore target must be a directory: ${target}"
-      fi
-    fi
-    if [[ -e "${target}" && "${force}" -ne 1 ]] &&
-       { [[ -f "${target}" ]] || [[ -n "$(find "${target}" -mindepth 1 -print -quit)" ]]; }; then
-      fail "Refusing to overwrite non-empty ${RESTORE_COMMON_PATH}/${path}; stop the stack, take a fresh backup, then rerun with --force."
+  # Replace and roll back in a predictable order regardless of archive order.
+  for path in "${RESTORE_TARGETS[@]}"; do
+    if [[ -n "${selected[$path]:-}" ]]; then
+      RESTORE_SELECTED+=("${path}")
     fi
   done
+}
 
-  if [[ "${dry_run}" -eq 1 ]]; then
-    printf 'Validated %s entries for restore into %s\n' "${#archive_entries[@]}" "${RESTORE_COMMON_PATH}"
-    return 0
+restore_check_destination() {
+  local path="$1" common_device="$2" force="$3" parent target destination first_entry
+  parent="${RESTORE_COMMON_PATH}/${path%/*}"
+  target="${RESTORE_COMMON_PATH}/${path}"
+  [[ ! -L "${parent}" && ! -L "${target}" ]] || fail "Restore destination contains a symbolic link: ${path}"
+  [[ ! -e "${parent}" || -d "${parent}" ]] || fail "Restore parent is not a directory: ${parent}"
+  # Renames must stay on one filesystem; mv could otherwise copy and remove
+  # files before failing on a separately mounted configuration directory.
+  for destination in "${parent}" "${target}"; do
+    if [[ -e "${destination}" ]]; then
+      [[ "$(stat -c '%d' "${destination}")" == "${common_device}" ]] ||
+        fail "Restore target is on another filesystem; use a native application restore: ${destination}"
+    fi
+  done
+  if [[ -e "${target}" ]]; then
+    if [[ "${path}" == "${LEGACY_GLANCES_FILE}" ]]; then
+      [[ -f "${target}" ]] || fail "Restore target must be a regular file: ${target}"
+    else
+      [[ -d "${target}" ]] || fail "Restore target must be a directory: ${target}"
+    fi
   fi
+  [[ -e "${target}" && "${force}" -ne 1 ]] || return 0
+  first_entry="$(find "${target}" -mindepth 1 -print -quit)" || fail "Cannot inspect restore target: ${target}"
+  if [[ -f "${target}" || -n "${first_entry}" ]]; then
+    fail "Refusing to overwrite non-empty ${target}. Stop the stack, take a fresh backup, then rerun with --force."
+  fi
+}
 
+restore_stage_archive() {
+  local archive="$1" path
   RESTORE_STAGE_DIR="$(mktemp -d "${RESTORE_COMMON_PATH}/.restore-configs.XXXXXX")" || fail "Failed to create restore staging directory."
   RESTORE_ATTEMPTED=()
   RESTORE_CREATED_PARENTS=()
@@ -1938,8 +1506,8 @@ cmd_restore() {
     fail "Archive contains symbolic links; restore aborted."
   fi
   find "${RESTORE_STAGE_DIR}/new" -perm /6000 -exec chmod a-s {} +
-  for path in "${selected_paths[@]}"; do
-    if [[ "${path}" == "Glances/glances.conf" ]]; then
+  for path in "${RESTORE_SELECTED[@]}"; do
+    if [[ "${path}" == "${LEGACY_GLANCES_FILE}" ]]; then
       [[ -f "${RESTORE_STAGE_DIR}/new/${path}" ]] || fail "Archived Glances config is not a regular file."
     else
       [[ -d "${RESTORE_STAGE_DIR}/new/${path}" ]] || fail "Archived configuration is not a directory: ${path}"
@@ -1947,26 +1515,23 @@ cmd_restore() {
     chown -R "${PUID}:${PGID}" "${RESTORE_STAGE_DIR}/new/${path}" || fail "Failed to prepare ownership for ${path}."
     mkdir -p "${RESTORE_STAGE_DIR}/originals/${path%/*}" "${RESTORE_STAGE_DIR}/rejected/${path%/*}"
   done
+}
 
-  for path in "${selected_paths[@]}"; do
-    parent="${RESTORE_COMMON_PATH}/${path%/*}"
-    if [[ ! -d "${parent}" ]]; then
-      mkdir "${parent}"
-      RESTORE_CREATED_PARENTS+=("${parent}")
-      chown "${PUID}:${PGID}" "${parent}"
-      chmod 0750 "${parent}"
-    fi
-    target="${RESTORE_COMMON_PATH}/${path}"
-    RESTORE_ATTEMPTED+=("${path}")
-    if [[ -e "${target}" ]]; then
-      mv -- "${target}" "${RESTORE_STAGE_DIR}/originals/${path}" || fail "Failed to preserve existing ${path}."
-    fi
-    mv -- "${RESTORE_STAGE_DIR}/new/${path}" "${target}" || fail "Failed to replace ${path}; rolling back."
-  done
-  RESTORE_COMMITTED=1
-
-  log_ok "Configuration restore completed: ${archive}"
-  log_info "HOMARR_SECRET_ENCRYPTION_KEY and Gluetun credentials were not restored; keep the existing protected values."
+restore_replace_target() {
+  local path="$1" parent target
+  parent="${RESTORE_COMMON_PATH}/${path%/*}"
+  if [[ ! -d "${parent}" ]]; then
+    mkdir "${parent}"
+    RESTORE_CREATED_PARENTS+=("${parent}")
+    chown "${PUID}:${PGID}" "${parent}"
+    chmod 0750 "${parent}"
+  fi
+  target="${RESTORE_COMMON_PATH}/${path}"
+  RESTORE_ATTEMPTED+=("${path}")
+  if [[ -e "${target}" ]]; then
+    mv -- "${target}" "${RESTORE_STAGE_DIR}/originals/${path}" || fail "Failed to preserve existing ${path}."
+  fi
+  mv -- "${RESTORE_STAGE_DIR}/new/${path}" "${target}" || fail "Failed to replace ${path}; rolling back."
 }
 
 # ---------------------------------------------------------------------------
@@ -1997,8 +1562,7 @@ main() {
 
   case "${subcommand}" in
     setup) cmd_setup "$@" ;;
-    doctor) cmd_doctor "$@" ;;
-    security-check) cmd_security_check "$@" ;;
+    doctor|security-check) cmd_diagnostic "${subcommand}" "$@" ;;
     backup) cmd_backup "$@" ;;
     restore) cmd_restore "$@" ;;
     help|-h|--help) usage ;;

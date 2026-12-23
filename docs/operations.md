@@ -76,9 +76,8 @@ Security model:
 - qBittorrent is the only service routed through Gluetun/Mullvad.
 - nginx is intended for LAN use. Router rules should keep `NGINX_PORT` non-public; Docker-published ports usually bypass the NAS host firewall. nginx also serves only private-network clients and local host names (see [`setup.md`](setup.md#lan-binding)).
 - Seerr stays direct on its configured port.
-- Homarr is public only inside the trusted LAN. Its NAS Control Room board requires credentials.
-- Glances and Gluetun telemetry have no published host ports.
-- No container can reach the Docker API. Keep credentials and private telemetry off the public board.
+- Gluetun binds its control API to `127.0.0.1:8000` inside the network namespace it shares with qBittorrent. The default policy denies access. Keep the port unpublished.
+- No service mounts the Docker socket.
 
 ## Memory on a small NAS
 
@@ -100,8 +99,6 @@ Non-critical services have memory caps so their runtimes collect garbage sooner 
 | Prowlarr | `PROWLARR_MEM_LIMIT` | `768m` |
 | Bazarr | `BAZARR_MEM_LIMIT` | `1g` |
 | FlareSolverr | `FLARESOLVERR_MEM_LIMIT` | `1g` |
-| Homarr | `HOMARR_MEM_LIMIT` | `1g` |
-| Glances | `GLANCES_MEM_LIMIT` | `256m` |
 
 Set a variable in `.env` and recreate that service to change its cap. A container that keeps restarting with exit code 137 hit its cap; raise it. Jellyfin, qBittorrent, Sonarr, Radarr, and Seerr are deliberately uncapped. Also apply the qBittorrent and Jellyfin low-memory settings in [`first-run.md`](first-run.md).
 
@@ -118,17 +115,18 @@ Restart existing containers with `docker compose start` after a routine backup. 
 
 By default, archives are written to `${COMMON_PATH}/Backups` and include only app config folders:
 - `Jellyfin/Config`
-- Seerr application configuration
+- `Jellyseerr/Config` (Seerr), excluding `Jellyseerr/Config/logs` because its live log symlinks would fail restore validation
 - `Sonarr/Config`
 - `Radarr/Config`
 - `Prowlarr/Config`
 - `Bazarr/Config`
 - `Qbittorrent/Config`
-- `Homarr/AppData`
-- `Glances/glances.conf`
-- legacy `Homepage/Config`, when present, for existing backup compatibility
 
-Gluetun auth configuration is generated from the separately preserved telemetry key and is excluded. Keep `.env` and its secrets in a separate secure backup.
+New backups cover only the active configurations above. Before publishing a backup or pruning older copies, the helper checks that the archive contains only regular files and directories. Links and special files fail this check.
+
+Restore still accepts `Homarr/AppData`, `Glances/glances.conf` and `Homepage/Config` in older archives. Check older archives with a dry run before relying on them. Restore rejects symlink entries, including any Seerr log links captured by earlier versions.
+
+Keep `.env` and its secrets in a separate secure backup.
 
 App archives can still contain saved credentials and API keys. Keep them outside Git, with restricted access, and copy important checkpoints off the NAS.
 
@@ -137,14 +135,11 @@ Media libraries and downloads are excluded. To write backups somewhere else:
 ./scripts/stack.sh backup --output-dir /path/to/backups
 ```
 
-Before stopping services, also create a Homarr export after board or integration changes. Keep `HOMARR_SECRET_ENCRYPTION_KEY` separately; it is required to decrypt restored integration credentials. The stopped full AppData archive is the migration checkpoint.
-
-Validate an archive before restoring it:
+Validate an archive before restoring it. For populated directories, `--force` allows the overwrite check to pass. **Keep `--dry-run` for validation** so the command leaves all files untouched.
 
 ```bash
-./scripts/stack.sh restore \
-  --archive /path/to/media-stack-configs-TIMESTAMP.SUFFIX.tar.gz \
-  --dry-run
+./scripts/stack.sh restore --dry-run --force \
+  --archive /path/to/media-stack-configs-TIMESTAMP.SUFFIX.tar.gz
 ```
 
 Stop the stack before a real restore. The restore command refuses to overwrite non-empty configuration folders unless you pass `--force`. Take a fresh backup before using that option.
@@ -153,7 +148,7 @@ Archived configuration targets are replaced, not merged: `--force` removes desti
 
 Restore rejects symlinked service/configuration destinations and targets on a different filesystem from `COMMON_PATH`, so replacements can use same-filesystem renames. Use an application-native restore for separately mounted configuration paths. If replacement fails, the script restores displaced targets; if recovery itself fails, it reports the staging path and preserves the originals there for manual recovery.
 
-The restore command never restores `.env`, Gluetun auth/API key, media libraries, or downloads. Regenerate auth files through setup using the preserved key when recovering on a new host. A database migration rollback requires matching pre-upgrade images and data, not an image downgrade alone.
+Restore leaves `.env`, media libraries and downloads alone. A database migration rollback requires matching pre-upgrade images and data.
 
 ## Hardware acceleration checks
 

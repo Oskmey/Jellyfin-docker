@@ -6,7 +6,6 @@ It includes:
 - Streaming: Jellyfin
 - Requests: Seerr
 - Library automation: Sonarr, Radarr, Prowlarr, Bazarr
-- Dashboard: Homarr with public family and private administrator boards
 - Downloader behind VPN: qBittorrent + Gluetun
 - Anti-bot helper: FlareSolverr
 - Local entrypoint: nginx reverse proxy. Seerr is direct on its own port.
@@ -21,9 +20,12 @@ It includes:
 
 ## Quick Start
 
+For existing deployments, read the [migration steps](docs/updating.md#retire-the-dashboard) before changing the checkout or running setup.
+
 1. Install prerequisites
 - Linux host with Docker Engine and Docker Compose (`docker compose` or `docker-compose`)
 - Mullvad WireGuard details
+- `jq` is required only for `security-check` and CI.
 - A path with enough storage for your media
 - If Docker is not on `PATH`, set `DOCKER_BIN` and/or `DOCKER_COMPOSE_BIN` before running the helper scripts.
 
@@ -31,7 +33,7 @@ It includes:
 ```bash
 ./scripts/stack.sh setup
 ```
-This generates `.env`, creates only missing data and configuration folders, creates the restricted Gluetun telemetry policy, and validates your Compose config.
+This generates `.env`, creates only missing data and configuration folders, and validates your Compose config.
 
 3. Start the stack
 For an existing installation, follow [`docs/updating.md`](docs/updating.md) before starting with the revised Compose file.
@@ -40,7 +42,9 @@ docker compose up -d
 ```
 
 4. Open the services
-- `http://<host>:<NGINX_PORT>/` (Homarr)
+
+Bookmark the app paths directly. nginx has no landing page. Unknown paths, including `/` and `/homepage`, return 404 on the LAN.
+
 - `http://<host>:<NGINX_PORT>/jellyfin/`
 - `http://<host>:5055/` (Seerr, unless you changed its port in `.env`)
 - `http://<host>:<NGINX_PORT>/sonarr/`
@@ -60,26 +64,22 @@ cp .env.example .env
 # Edit .env before continuing.
 ./scripts/stack.sh setup --non-interactive --env-file .env
 ```
-Setup creates the required folders, Gluetun/Glances files, and missing secrets; copying `.env` alone is insufficient.
+Setup creates missing directories and validates the Compose configuration.
 
 Required values:
 - `COMMON_PATH`
 - `TZ`, `PUID`, `PGID`
 - `WIREGUARD_ADDRESSES`
 - `WIREGUARD_PRIVATE_KEY`
-- `HOMARR_BASE_URL` (the browser-facing origin, for example `http://nas.local:8090`, without a path)
-- `HOMARR_SECRET_ENCRYPTION_KEY` (setup generates a 64-character hexadecimal key)
-- `GLUETUN_CONTROL_API_KEY` (setup generates this)
 
 Optional values:
 - `BIND_IP` defaults to `0.0.0.0`. Use `127.0.0.1` for localhost-only testing.
 - `NGINX_PORT` (default `8090`)
-- Seerr port, which defaults to `5055`
+- `JELLYSEERR_PORT` (default `5055`)
 - `JELLYFIN_RENDER_GID` defaults to `109`. Setup first checks the render device's numeric group, then the host `render` group.
 - `LOG_MAX_SIZE` / `LOG_MAX_FILE` (Docker JSON log rotation defaults)
-- Browser-facing Seerr URL for the Homarr application card
 - `SERVER_COUNTRIES` (default `Sweden`)
-- `PROWLARR_MEM_LIMIT`, `BAZARR_MEM_LIMIT`, `FLARESOLVERR_MEM_LIMIT`, `HOMARR_MEM_LIMIT`, `GLANCES_MEM_LIMIT` (memory caps for non-critical services; see [`docs/operations.md`](docs/operations.md#memory-on-a-small-nas))
+- `PROWLARR_MEM_LIMIT`, `BAZARR_MEM_LIMIT`, `FLARESOLVERR_MEM_LIMIT` (memory caps for non-critical services; see [`docs/operations.md`](docs/operations.md#memory-on-a-small-nas))
 - `WIREGUARD_ALLOWED_IPS` (default `0.0.0.0/0` for the IPv4 tunnel)
 
 ## Common Commands
@@ -117,21 +117,24 @@ Optional env-file repair if you need the scripts to normalize `.env` line ending
 ./scripts/stack.sh security-check --fix-env
 ```
 
-Back up app configs only:
+For a routine [configuration backup](docs/operations.md#backup-basics), stop writers first and restart the existing containers afterward.
+
 ```bash
+docker compose stop
 ./scripts/stack.sh backup
+docker compose start
 ```
 
-Validate a backup before restoring it:
+To validate a backup against a populated installation, keep `--dry-run` in the command. It prevents any changes to the destination.
+
 ```bash
-./scripts/stack.sh restore --archive /path/to/media-stack-configs-TIMESTAMP.SUFFIX.tar.gz --dry-run
+./scripts/stack.sh restore --dry-run --force --archive /path/to/media-stack-configs-TIMESTAMP.SUFFIX.tar.gz
 ```
 
 ## Documentation
 
 - Setup details: [`docs/setup.md`](docs/setup.md)
 - First-run wiring: [`docs/first-run.md`](docs/first-run.md)
-- Homarr board recipe: [`docs/homarr.md`](docs/homarr.md)
 - Operations: [`docs/operations.md`](docs/operations.md)
 - Updating and rollback: [`docs/updating.md`](docs/updating.md)
 - Troubleshooting: [`docs/troubleshooting.md`](docs/troubleshooting.md)
@@ -159,8 +162,7 @@ Validate a backup before restoring it:
 - Core services now include healthchecks to make restarts and cold starts more predictable.
 - Images use literal `:latest` tags, except Gluetun, which tracks its newest stable release through `:v3` because its `latest` tag is a development build. Updates are manual and staged per service; follow [`docs/updating.md`](docs/updating.md) before pulling images or migrating data.
 - Docker JSON logs are rotated by default to reduce slow NAS disk growth.
-- No container has access to the Docker API, so the Homarr dashboard cannot read container settings or secrets.
-- Homarr, Glances, and Gluetun telemetry are internal. nginx is the only Homarr entrypoint.
+- No service mounts the Docker socket. Gluetun's control API binds to loopback in the shared VPN namespace and denies access by default.
 - nginx is intended for LAN use. Keep `BIND_IP` and `NGINX_PORT` behind your router and do not forward it publicly. Docker-published ports usually bypass the NAS host firewall, so the router is the boundary that matters.
 - As a second layer, nginx answers only private-network clients (403 otherwise) and only local host names such as the NAS IP, `nas` or `nas.local` (421 otherwise, which blocks DNS rebinding). See [`docs/setup.md`](docs/setup.md#lan-binding) to allow another host name.
 - Seerr stays direct on its configured port. Do not forward that port publicly.

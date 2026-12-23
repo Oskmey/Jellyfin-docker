@@ -47,8 +47,8 @@ services:
       WIREGUARD_ALLOWED_IPS: ${WIREGUARD_ALLOWED_IPS:-0.0.0.0/0}
       SERVER_COUNTRIES: ${SERVER_COUNTRIES:-Sweden}
       DNS_UPSTREAM_RESOLVERS: cloudflare
-      HTTP_CONTROL_SERVER_ADDRESS: :8000
-      HTTP_CONTROL_SERVER_AUTH_CONFIG_FILEPATH: /gluetun/auth/config.toml
+      # Keep the control server inside the shared Gluetun/qBittorrent namespace.
+      HTTP_CONTROL_SERVER_ADDRESS: 127.0.0.1:8000
     healthcheck:
       test: ["CMD", "/gluetun-entrypoint", "healthcheck"]
       interval: 30s
@@ -57,10 +57,6 @@ services:
       start_period: 20s
     networks:
       - media
-    expose:
-      - "8000"
-    volumes:
-      - ${COMMON_PATH:?Set COMMON_PATH in .env}/Gluetun/Auth/config.toml:/gluetun/auth/config.toml:ro
 
   qbittorrent:
     image: lscr.io/linuxserver/qbittorrent:latest
@@ -215,62 +211,9 @@ services:
     volumes:
       - ${COMMON_PATH:?Set COMMON_PATH in .env}/Jellyseerr/Config:/app/config
 
-  homarr:
-    image: ghcr.io/homarr-labs/homarr:latest
-    container_name: homarr
-    mem_limit: ${HOMARR_MEM_LIMIT:-1g}
-    logging: *default_logging
-    restart: unless-stopped
-    networks:
-      - media
-    environment:
-      PUID: ${PUID:?Set PUID in .env}
-      PGID: ${PGID:?Set PGID in .env}
-      TZ: ${TZ:?Set TZ in .env}
-      SECRET_ENCRYPTION_KEY: ${HOMARR_SECRET_ENCRYPTION_KEY:?Set HOMARR_SECRET_ENCRYPTION_KEY in .env}
-      BASE_URL: ${HOMARR_BASE_URL:?Set HOMARR_BASE_URL in .env}
-      AUTH_PROVIDERS: credentials
-    healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:7575/api/health/live').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
-      <<: *http_healthcheck_defaults
-    volumes:
-      - ${COMMON_PATH:?Set COMMON_PATH in .env}/Homarr/AppData:/appdata
-
-  glances:
-    image: nicolargo/glances:latest
-    container_name: glances
-    mem_limit: ${GLANCES_MEM_LIMIT:-256m}
-    logging: *default_logging
-    restart: unless-stopped
-    pid: host
-    networks:
-      - media
-    environment:
-      TZ: ${TZ:?Set TZ in .env}
-      GLANCES_OPT: "-w --disable-webui --disable-process --disable-plugin network -C /etc/glances.conf"
-    expose:
-      - "61208"
-    healthcheck:
-      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:61208/api/4/status', timeout=5)"]
-      <<: *http_healthcheck_defaults
-    security_opt:
-      - no-new-privileges:true
-    volumes:
-      - ${COMMON_PATH:?Set COMMON_PATH in .env}/Glances/glances.conf:/etc/glances.conf:ro
-      - /etc/os-release:/etc/os-release:ro
-      - /sys:/sys:ro
-      - ${COMMON_PATH:?Set COMMON_PATH in .env}/Data:/host-data:ro
-
   nginx-proxy:
     image: nginx:latest
     container_name: nginx-proxy
-    command:
-      - /bin/sh
-      - -c
-      - >-
-        mkdir -p /usr/share/nginx/html/assets &&
-        cp -a /asset-source/. /usr/share/nginx/html/assets/ &&
-        exec nginx -g 'daemon off;'
     logging: *default_logging
     restart: unless-stopped
     networks:
@@ -284,4 +227,3 @@ services:
       - ${BIND_IP:-0.0.0.0}:${NGINX_PORT:-8090}:80
     volumes:
       - ./nginx/conf.d:/etc/nginx/conf.d:ro
-      - ./nginx/assets:/asset-source:ro

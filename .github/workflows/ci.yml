@@ -24,7 +24,7 @@ jobs:
       - name: Install CI dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y shellcheck yamllint
+          sudo apt-get install -y jq shellcheck yamllint
 
       - name: Run CI checks
         run: bash scripts/ci.sh
