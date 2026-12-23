@@ -283,6 +283,7 @@ is_decimal() {
   [[ -n "$1" && "$1" != *[!0-9]* ]]
 }
 
+# The caller passes a setting name. When key=PUID, ${!key} reads the value of PUID.
 validate_integer() {
   local key="$1"
   is_decimal "${!key:-}" || fail "${key} must be numeric in ${ENV_FILE}."
@@ -412,8 +413,9 @@ setup_validate_env_serialization() {
 }
 
 setup_prompt_value() {
-  local key="$1" default="${!1-}" prompt="$1" value
+  local key="$1" prompt="$1" default value
   local options=()
+  default="${!key:-}"
   if [[ "${key}" == WIREGUARD_PRIVATE_KEY ]]; then
     options+=(-s)
     if [[ -n "${default}" ]]; then
@@ -852,7 +854,7 @@ security_get_listeners() {
     else
       ss -lntu
     fi
-  '
+  ' | security_listener_endpoints
 }
 
 # netstat prints the local endpoint in column 4. ss includes a state column,
@@ -876,7 +878,7 @@ security_control_listener_is_local() {
     [[ "${endpoint}" == *:8000 ]] || continue
     [[ "${endpoint}" == 127.0.0.1:8000 ]] || return 1
     found=1
-  done < <(security_listener_endpoints)
+  done
   (( found ))
 }
 
@@ -888,6 +890,7 @@ security_check_gluetun_control_policy() {
     fail "Gluetun needs its read-only control policy mount."
   fi
   listeners="$(security_get_listeners "${gluetun_id}")" || fail "Cannot inspect Gluetun listeners with netstat or ss."
+  # In these checks, <<< passes a captured response to a command as input.
   security_control_listener_is_local <<< "${listeners}" ||
     fail "Gluetun must listen on 127.0.0.1:8000 only."
 
@@ -971,7 +974,7 @@ security_tunnel_has_both_listeners() {
       tcp) tcp=1 ;;
       udp) udp=1 ;;
     esac
-  done < <(security_listener_endpoints)
+  done
   (( tcp && udp ))
 }
 

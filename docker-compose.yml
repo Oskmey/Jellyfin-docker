@@ -4,6 +4,9 @@ networks:
   media:
     driver: bridge
 
+# The x- sections hold settings shared by several containers.
+# &name labels a block, *name reuses it, and <<: *name copies its keys here.
+# In a variable, :- supplies a default and :? explains a missing setting.
 x-linuxserver-env: &linuxserver_env
   PUID: ${PUID:?Set PUID in .env}
   PGID: ${PGID:?Set PGID in .env}
@@ -70,6 +73,7 @@ services:
     image: lscr.io/linuxserver/qbittorrent:latest
     container_name: qbittorrent
     logging: *default_logging
+    # Share the VPN connection. Other apps reach the WebUI at gluetun:8080.
     network_mode: service:gluetun
     depends_on:
       gluetun:
@@ -214,7 +218,7 @@ services:
       LOG_LEVEL: info
       TZ: ${TZ:?Set TZ in .env}
     healthcheck:
-      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:5055/api/v1/status').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:5055/api/v1/status || exit 1"]
       <<: *http_healthcheck_defaults
     volumes:
       - ${COMMON_PATH:?Set COMMON_PATH in .env}/Jellyseerr/Config:/app/config
@@ -232,6 +236,6 @@ services:
       timeout: 10s
       retries: 3
     ports:
-      - ${BIND_IP:-0.0.0.0}:${NGINX_PORT:-8090}:80
+      - "${BIND_IP:-0.0.0.0}:${NGINX_PORT:-8090}:80"
     volumes:
       - ./nginx/conf.d:/etc/nginx/conf.d:ro

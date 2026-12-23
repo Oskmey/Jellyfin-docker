@@ -122,7 +122,7 @@ By default, archives are written to `${COMMON_PATH}/Backups` and include only ap
 - `Bazarr/Config`
 - `Qbittorrent/Config`
 
-New backups cover only the active configurations above. Before publishing a backup or pruning older copies, the helper checks that the archive contains only regular files and directories. Links and special files fail this check.
+New backups cover only the active configurations above. Service and configuration folders must be real directories. For example, a symlink from `Jellyfin` to another disk will stop the backup because restore cannot safely replace that layout. Before publishing a backup or pruning older copies, the helper checks that the archive contains only regular files and directories. Links and special files fail this check.
 
 Restore still accepts `Homarr/AppData`, `Glances/glances.conf` and `Homepage/Config` in older archives. Check older archives with a dry run before relying on them. Restore rejects symlink entries, including any Seerr log links captured by earlier versions.
 

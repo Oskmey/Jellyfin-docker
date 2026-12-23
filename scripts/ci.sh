@@ -388,6 +388,13 @@ EOF
   unlink "${TEST_ROOT}/backup source/Sonarr/Config/link"
   [[ -f "${archives[0]}" ]] || fail "A failed backup pruned the last good archive."
 
+  ln -s Sonarr "${TEST_ROOT}/backup source/Radarr"
+  if "${REPO_ROOT}/scripts/stack.sh" backup --env-file "${backup_env}" --output-dir "${output_dir}" --keep 1 >/dev/null 2>&1; then
+    fail "Backup followed a symlinked service directory."
+  fi
+  unlink "${TEST_ROOT}/backup source/Radarr"
+  [[ -f "${archives[0]}" ]] || fail "A symlinked service pruned the last good archive."
+
   mkdir "${TEST_ROOT}/backup source/Radarr"
   touch "${TEST_ROOT}/backup source/Radarr/Config"
   if "${REPO_ROOT}/scripts/stack.sh" backup --env-file "${backup_env}" --output-dir "${output_dir}" --keep 1 >/dev/null 2>&1; then
@@ -636,13 +643,14 @@ test_vpn_diagnostics() {
   fi
 
   local loopback='tcp 0 0 127.0.0.1:8000 0.0.0.0:* LISTEN'
-  security_control_listener_is_local <<< "${loopback}" || fail "Loopback control listener was rejected."
+  security_listener_endpoints <<< "${loopback}" | security_control_listener_is_local ||
+    fail "Loopback control listener was rejected."
   for invalid in 'tcp 0 0 0.0.0.0:8000 0.0.0.0:* LISTEN' 'tcp 0 0 :::8000 :::* LISTEN'; do
-    if printf '%s\n' "${loopback}" "${invalid}" | security_control_listener_is_local; then
+    if printf '%s\n' "${loopback}" "${invalid}" | security_listener_endpoints | security_control_listener_is_local; then
       fail "Control server check accepted a wildcard listener."
     fi
   done
-  if security_control_listener_is_local <<< 'tcp 0 0 127.0.0.1:8001 0.0.0.0:* LISTEN'; then
+  if security_listener_endpoints <<< 'tcp 0 0 127.0.0.1:8001 0.0.0.0:* LISTEN' | security_control_listener_is_local; then
     fail "Control server check accepted a missing listener."
   fi
 
@@ -671,13 +679,16 @@ test_vpn_diagnostics() {
 
   local tcp='tcp LISTEN 0 128 192.0.2.1%tun0:4500 0.0.0.0:*'
   local udp='udp UNCONN 0 0 192.0.2.1%tun0:4500 0.0.0.0:*'
-  printf '%s\n' "${tcp}" "${udp}" | security_tunnel_has_both_listeners 192.0.2.1 4500 ||
+  local endpoints
+  endpoints="$(printf '%s\n' "${tcp}" "${udp}" | security_listener_endpoints)"
+  security_tunnel_has_both_listeners 192.0.2.1 4500 <<< "${endpoints}" ||
     fail "Tunnel check rejected matching TCP and UDP sockets."
-  if printf '%s\n' "${tcp}" "${udp}" | security_tunnel_has_both_listeners 192.0.2.1 450; then
+  if security_tunnel_has_both_listeners 192.0.2.1 450 <<< "${endpoints}"; then
     fail "Tunnel check accepted a partial port match."
   fi
   for invalid in 'tcp LISTEN 0 128 192.0.2.2%eth0:4500 *:*' 'udp 0 0 0.0.0.0:4500 0.0.0.0:*' 'tcp6 0 0 :::4500 :::* LISTEN'; do
-    if printf '%s\n' "${tcp}" "${udp}" "${invalid}" | security_tunnel_has_both_listeners 192.0.2.1 4500; then
+    endpoints="$(printf '%s\n' "${tcp}" "${udp}" "${invalid}" | security_listener_endpoints)"
+    if security_tunnel_has_both_listeners 192.0.2.1 4500 <<< "${endpoints}"; then
       fail "Tunnel check accepted a second listener outside the VPN."
     fi
   done

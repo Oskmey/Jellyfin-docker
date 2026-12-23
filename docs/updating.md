@@ -14,10 +14,10 @@ Use this procedure for a deployment that still runs Homarr and Glances. Keep ima
 ```bash
 ./scripts/stack.sh doctor
 docker compose up -d --force-recreate --pull never gluetun qbittorrent
-docker compose up -d --no-deps --force-recreate --pull never nginx-proxy
+docker compose up -d --no-deps --force-recreate --pull never nginx-proxy jellyseerr
 ```
 
-Restart only the other services that were running with `docker compose start <service> ...`. Run the [functional checks](#deploy-one-stage) below. From the LAN, verify `/health` returns 200, `/` and `/homepage` return 404, and existing app bookmarks and the direct Seerr port work.
+Recreating Seerr applies its lighter `wget` health check. Restart only the other services that were running with `docker compose start <service> ...`. Run the [functional checks](#deploy-one-stage) below. From the LAN, verify `/health` returns 200, `/` and `/homepage` return 404, and existing app bookmarks and the direct Seerr port work.
 
 ## Release snapshot: 2026-10-08
 
